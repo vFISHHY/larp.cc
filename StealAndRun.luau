@@ -1599,6 +1599,54 @@ local okUI, uiError = pcall(function()
         layoutSidebar()
     end))
 
+    -- WindUI restores the window position saved in the shared larp.cc config
+    -- folder, which may be off the bottom-right of a different game's viewport.
+    -- Nudge the window back in bounds shortly after creation and whenever the
+    -- viewport changes (WindUI's config load runs deferred, hence the retries).
+    local function clampWindowOnScreen()
+        if not (Window and mainFrame) then
+            return
+        end
+        local cam = workspace.CurrentCamera
+        local vp = if cam then cam.ViewportSize else Vector2.new(1920, 1080)
+        local size = mainFrame.AbsoluteSize
+        local pos = mainFrame.AbsolutePosition
+        if size.X <= 0 or size.Y <= 0 then
+            return
+        end
+        local nx = math.clamp(pos.X, 0, math.max(0, vp.X - size.X))
+        local ny = math.clamp(pos.Y, 0, math.max(0, vp.Y - size.Y))
+        if math.abs(nx - pos.X) > 1 or math.abs(ny - pos.Y) > 1 then
+            mainFrame.Position = UDim2.fromOffset(
+                nx + size.X * mainFrame.AnchorPoint.X,
+                ny + size.Y * mainFrame.AnchorPoint.Y
+            )
+        end
+    end
+    for _, delay in ipairs({ 0.25, 0.8, 1.6 }) do
+        task.delay(delay, function()
+            if state.running then
+                pcall(clampWindowOnScreen)
+            end
+        end)
+    end
+    task.spawn(function()
+        while state.running and Window do
+            local cam = workspace.CurrentCamera
+            if cam then
+                local conn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+                    pcall(clampWindowOnScreen)
+                end)
+                while state.running and Window and workspace.CurrentCamera == cam do
+                    task.wait(0.5)
+                end
+                conn:Disconnect()
+            else
+                task.wait(0.5)
+            end
+        end
+    end)
+
     Window:SelectTab(1)
 
     genv.SrUI = {
