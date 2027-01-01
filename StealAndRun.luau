@@ -612,6 +612,11 @@ local function drawTarget(cam, target, now)
         return
     end
     local left, top, right, bottom = snap.left, snap.top, snap.right, snap.bottom
+    local vp = cam.ViewportSize
+    if right < 0 or left > vp.X or bottom < 0 or top > vp.Y then
+        hidePool(entry)
+        return
+    end
     entry.rect = { left = left, top = top, right = right, bottom = bottom }
 
     local color = targetColor(target)
