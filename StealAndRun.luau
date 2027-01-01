@@ -1,0 +1,1613 @@
+--!nocheck
+-- larp.cc - Steal And Run (RobRun) legit soft aim + ESP.
+-- Place 111313198658501, observed placeVersion 1637 (probed live 2027-01-01).
+--
+-- Runtime facts this script is built on (all observed on that build):
+--   * Characters are standard R15 rigs (Head, Upper/LowerTorso, arms, hands,
+--     legs, feet). A visual-only "RobRunBody" child model sits under the
+--     character and inflates Model:GetBoundingBox, so the ESP box is built
+--     from the 15 real R15 parts instead.
+--   * The game locks the mouse to the centre (MouseBehavior.LockCenter) while
+--     in play; a mousemoverel(80, 0) nudge rotated the camera yaw by about
+--     1.11 degrees (signed slope ~ -0.0139 deg/px at hip fire, sensitivity 1),
+--     so the camera follows real mouse movement and mousemoverel is the right
+--     input path. Direct CFrame writes are overridden by the camera rig.
+--   * ADS / aim state is LocalPlayer:GetAttribute("RobRunAiming") == true,
+--     driven by the game's own right-mouse input (RobRunCombatClient).
+--   * Shots use workspace.CurrentCamera.CFrame.LookVector as their direction
+--     (RobRunCombatClient), so pointing the camera at the aim point is the
+--     whole job; there is no separate aim remote to touch.
+--   * Relation attributes used by the game's own crosshair tint logic
+--     (RobRunCombatClient look()):
+--       RobRunParty (number, equal parties are teammates)
+--       RobRunRole  ("Cop" / "Robber", opposite roles are hostile)
+--       RobRunSurrender (set on a surrendered player)
+--   * Pitch and ADS degrees-per-pixel are NOT hardcoded: the script measures
+--     both live with two small mousemoverel nudges per input mode and caches
+--     the result. Numbers depend on the user's Roblox mouse sensitivity and
+--     the game's ADS multiplier, so a constant would go stale.
+--   * The game's client side RobRunAntiCheat folder is only a toggle table
+--     (Bypass RemoteFunction, SetEnabled/Whitelist RemoteEvents); real checks
+--     are server side. Nothing here touches those remotes. The aim is a slow
+--     mouse pull that only runs while the user holds the aim key / ADS, with
+--     no snap, no silent aim, no shot redirection and no remote calls.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local genv = getgenv()
+
+-- Replace any previous copy of this engine/menu first.
+local previous = genv.SR_ESP
+if previous and type(previous.Stop) == "function" then
+    pcall(previous.Stop)
+end
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Tunables --------------------------------------------------------------------
+-- These are the only fixed performance constants; every camera sensitivity
+-- value is measured at runtime (see "Mouse calibration" below).
+local AIM_DEADZONE_DEG = 0.02  -- residual angular error treated as on target
+local AIM_MAX_STEP_PX = 24     -- hard cap on pixels pushed in one frame
+local CAL_HIP_NUDGE = 60       -- px for the calibration nudge at hip fire
+local CAL_ADS_NUDGE = 18       -- px for the calibration nudge while ADS
+local CAL_SETTLE = 0.10        -- seconds the camera must hold still
+local CAL_TIMEOUT = 1.4        -- give up waiting for the camera to settle
+local ESP_FADE = 0.75          -- seconds a lost target's drawings stay hidden
+
+local state = {
+    running = true,
+    -- aim
+    aimEnabled = true,
+    aimKey = "MouseRight",
+    assistOnAds = true,
+    fovRadius = 90,
+    smoothness = 4,
+    maxDist = 180,
+    onlyVisible = false,
+    aimIgnoreTeammates = true,
+    aimIgnoreSurrendered = true,
+    hostileOnly = false,
+    preferHead = true,
+    -- esp
+    espEnabled = true,
+    espDistance = 300,
+    showBox = true,
+    showSkeleton = true,
+    showName = true,
+    showDistance = true,
+    showHealth = true,
+    showTeammates = false,
+    showSurrendered = true,
+    -- status
+    lastAimErrYaw = 0,
+    lastAimErrPitch = 0,
+    aimTarget = nil,
+}
+
+-- Palette
+local COLOR_HOSTILE = Color3.fromRGB(255, 84, 96)
+local COLOR_NEUTRAL = Color3.fromRGB(232, 226, 255)
+local COLOR_TEAMMATE = Color3.fromRGB(88, 214, 132)
+local COLOR_SKELETON = Color3.fromRGB(190, 170, 255)
+local COLOR_DISTANCE = Color3.fromRGB(200, 190, 220)
+local COLOR_HEALTH = Color3.fromRGB(88, 214, 132)
+local COLOR_FOV = Color3.fromRGB(168, 85, 247)
+
+-- Rig data --------------------------------------------------------------------
+local R15_PARTS = {
+    "Head", "UpperTorso", "LowerTorso",
+    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+    "RightUpperArm", "RightLowerArm", "RightHand",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+}
+local R15_SEGMENTS = {
+    { "UpperTorso", "Head" },
+    { "UpperTorso", "LowerTorso" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LowerTorso", "RightUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+}
+local R6_PARTS = { "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
+local R6_SEGMENTS = {
+    { "Torso", "Head" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+local SKELETON_LINE_COUNT = #R15_SEGMENTS
+
+local function resolveRig(char)
+    local list, segments
+    if char:FindFirstChild("UpperTorso") then
+        list, segments = R15_PARTS, R15_SEGMENTS
+    else
+        list, segments = R6_PARTS, R6_SEGMENTS
+    end
+    local parts = {}
+    local found = 0
+    for _, name in ipairs(list) do
+        local part = char:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            parts[name] = part
+            found += 1
+        end
+    end
+    if found < 2 then
+        return nil
+    end
+    return { parts = parts, bounds = list, segments = segments }
+end
+
+-- World-space axis-aligned bounds of the character's rig parts. Each OBB is
+-- expanded by its own projection onto the world axes (CFrame axes x half size).
+local function rigBounds(rig)
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    local any = false
+    for _, name in ipairs(rig.bounds) do
+        local part = rig.parts[name]
+        if part then
+            local cf = part.CFrame
+            local s = part.Size
+            local c = cf.Position
+            local hx = (math.abs(cf.XVector.X) * s.X + math.abs(cf.YVector.X) * s.Y + math.abs(cf.ZVector.X) * s.Z) * 0.5
+            local hy = (math.abs(cf.XVector.Y) * s.X + math.abs(cf.YVector.Y) * s.Y + math.abs(cf.ZVector.Y) * s.Z) * 0.5
+            local hz = (math.abs(cf.XVector.Z) * s.X + math.abs(cf.YVector.Z) * s.Y + math.abs(cf.ZVector.Z) * s.Z) * 0.5
+            any = true
+            if c.X - hx < minX then minX = c.X - hx end
+            if c.X + hx > maxX then maxX = c.X + hx end
+            if c.Y - hy < minY then minY = c.Y - hy end
+            if c.Y + hy > maxY then maxY = c.Y + hy end
+            if c.Z - hz < minZ then minZ = c.Z - hz end
+            if c.Z + hz > maxZ then maxZ = c.Z + hz end
+        end
+    end
+    if not any then
+        return nil
+    end
+    return minX, minY, minZ, maxX, maxY, maxZ
+end
+
+-- Screen-space bounds of the 8 projected AABB corners (front corners only).
+local function projectRigBounds(cam, rig)
+    local minX, minY, minZ, maxX, maxY, maxZ = rigBounds(rig)
+    if not minX then
+        return nil
+    end
+    local left, top = math.huge, math.huge
+    local right, bottom = -math.huge, -math.huge
+    local any = false
+    for xi = 1, 2 do
+        local x = if xi == 1 then minX else maxX
+        for yi = 1, 2 do
+            local y = if yi == 1 then minY else maxY
+            for zi = 1, 2 do
+                local z = if zi == 1 then minZ else maxZ
+                local sp = cam:WorldToViewportPoint(Vector3.new(x, y, z))
+                if sp.Z > 0 then
+                    any = true
+                    if sp.X < left then left = sp.X end
+                    if sp.X > right then right = sp.X end
+                    if sp.Y < top then top = sp.Y end
+                    if sp.Y > bottom then bottom = sp.Y end
+                end
+            end
+        end
+    end
+    if not any then
+        return nil
+    end
+    return left, top, right, bottom
+end
+
+-- Relations (same rules as the game's crosshair colour logic)
+local function isTeammateOf(player, localParty)
+    if localParty == nil then
+        return false
+    end
+    local party = player:GetAttribute("RobRunParty")
+    return party ~= nil and party == localParty
+end
+
+local function isHostileTo(player, localRole)
+    local role = player:GetAttribute("RobRunRole")
+    if localRole == "Cop" then
+        return role == "Robber"
+    elseif localRole == "Robber" then
+        return role == "Cop"
+    end
+    return false
+end
+
+local function aimAllowed(t)
+    if t.health <= 0 then
+        return false
+    end
+    if t.teammate and state.aimIgnoreTeammates then
+        return false
+    end
+    if t.surrendered and state.aimIgnoreSurrendered then
+        return false
+    end
+    if state.hostileOnly and not t.hostile then
+        return false
+    end
+    return true
+end
+
+local function espAllowed(t)
+    if t.health <= 0 then
+        return false
+    end
+    if t.teammate and not state.showTeammates then
+        return false
+    end
+    if t.surrendered and not state.showSurrendered then
+        return false
+    end
+    return true
+end
+
+local function targetColor(t)
+    if t.teammate then
+        return COLOR_TEAMMATE
+    elseif t.hostile then
+        return COLOR_HOSTILE
+    end
+    return COLOR_NEUTRAL
+end
+
+-- Target collection ------------------------------------------------------------
+local function collectTargets(cam, localParty, localRole)
+    local camPos = cam.CFrame.Position
+    local maxDistance = math.max(state.espDistance, state.maxDist) + 20
+    local list = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local char = player.Character
+            local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if char and humanoid and root and humanoid.Health > 0 then
+                local distance = (root.Position - camPos).Magnitude
+                if distance <= maxDistance then
+                    local rig = resolveRig(char)
+                    if rig then
+                        local head = rig.parts.Head
+                        local torso = rig.parts.UpperTorso or rig.parts.Torso or root
+                        local headPos = head and head.Position or (torso.Position + Vector3.new(0, 1.5, 0))
+                        local torsoPos = torso.Position
+                        local aimWorld = state.preferHead and headPos or torsoPos
+                        local sp, onScreen = cam:WorldToViewportPoint(aimWorld)
+                        local surrendered = player:GetAttribute("RobRunSurrender") == true
+                        list[#list + 1] = {
+                            userId = player.UserId,
+                            player = player,
+                            char = char,
+                            humanoid = humanoid,
+                            root = root,
+                            rig = rig,
+                            name = player.Name,
+                            distance = distance,
+                            health = humanoid.Health,
+                            maxHealth = math.max(humanoid.MaxHealth, 1),
+                            teammate = isTeammateOf(player, localParty),
+                            surrendered = surrendered,
+                            hostile = isHostileTo(player, localRole),
+                            aimWorld = aimWorld,
+                            aimScreen = Vector2.new(sp.X, sp.Y),
+                            aimOnScreen = onScreen and sp.Z > 0,
+                            rootPosition = root.Position,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+-- ESP drawing ------------------------------------------------------------------
+local canDraw = type(Drawing) == "table" and type(Drawing.new) == "function"
+local espPools = {} -- userId -> pool entry
+local fovCircle = nil
+
+local function newLine()
+    local line = Drawing.new("Line")
+    line.Visible = false
+    line.Thickness = 1
+    line.Transparency = 1
+    line.Color = COLOR_SKELETON
+    return line
+end
+
+local function newSquare()
+    local square = Drawing.new("Square")
+    square.Visible = false
+    square.Thickness = 1
+    square.Transparency = 1
+    return square
+end
+
+local function newText(size)
+    local text = Drawing.new("Text")
+    text.Visible = false
+    text.Size = size
+    text.Center = true
+    text.Outline = true
+    text.OutlineColor = Color3.new(0, 0, 0)
+    text.Color = COLOR_NEUTRAL
+    return text
+end
+
+local function createPool()
+    local entry = {
+        skel = {},
+        box = { newLine(), newLine(), newLine(), newLine() },
+        nameText = newText(14),
+        distText = newText(13),
+        healthBg = newSquare(),
+        healthBar = newSquare(),
+        lastSeen = 0,
+    }
+    for i = 1, SKELETON_LINE_COUNT do
+        entry.skel[i] = newLine()
+    end
+    entry.healthBg.Filled = true
+    entry.healthBg.Color = Color3.fromRGB(20, 16, 32)
+    entry.healthBg.Transparency = 0.45
+    entry.healthBar.Filled = true
+    entry.healthBar.Color = COLOR_HEALTH
+    entry.healthBar.Transparency = 1
+    return entry
+end
+
+local function removePool(entry)
+    for _, line in ipairs(entry.skel) do
+        pcall(function() line:Remove() end)
+    end
+    for _, line in ipairs(entry.box) do
+        pcall(function() line:Remove() end)
+    end
+    pcall(function() entry.nameText:Remove() end)
+    pcall(function() entry.distText:Remove() end)
+    pcall(function() entry.healthBg:Remove() end)
+    pcall(function() entry.healthBar:Remove() end)
+end
+
+local function hidePool(entry)
+    for _, line in ipairs(entry.skel) do
+        line.Visible = false
+    end
+    for _, line in ipairs(entry.box) do
+        line.Visible = false
+    end
+    entry.nameText.Visible = false
+    entry.distText.Visible = false
+    entry.healthBg.Visible = false
+    entry.healthBar.Visible = false
+end
+
+local function clearAllEsp()
+    for id, entry in pairs(espPools) do
+        removePool(entry)
+        espPools[id] = nil
+    end
+end
+
+local function drawTarget(cam, target, now)
+    if not canDraw then
+        return
+    end
+    local entry = espPools[target.userId]
+    if not entry then
+        entry = createPool()
+        espPools[target.userId] = entry
+    end
+    entry.lastSeen = now
+
+    local left, top, right, bottom = projectRigBounds(cam, target.rig)
+    if not left then
+        hidePool(entry)
+        return
+    end
+    local vp = cam.ViewportSize
+    if (right - left) > vp.X * 3 or (bottom - top) > vp.Y * 3 then
+        hidePool(entry)
+        return
+    end
+
+    local color = targetColor(target)
+
+    -- Box
+    local box = entry.box
+    if state.showBox then
+        local corners = {
+            Vector2.new(left, top),
+            Vector2.new(right, top),
+            Vector2.new(right, bottom),
+            Vector2.new(left, bottom),
+        }
+        for i = 1, 4 do
+            local from = corners[i]
+            local to = corners[(i % 4) + 1]
+            box[i].From = from
+            box[i].To = to
+            box[i].Color = color
+            box[i].Thickness = 1
+            box[i].Transparency = 0.88
+            box[i].Visible = true
+        end
+    else
+        for i = 1, 4 do
+            box[i].Visible = false
+        end
+    end
+
+    -- Skeleton
+    local skel = entry.skel
+    local segments = target.rig.segments
+    for i = 1, SKELETON_LINE_COUNT do
+        local line = skel[i]
+        local seg = segments[i]
+        local shown = false
+        if state.showSkeleton and seg then
+            local pa = target.rig.parts[seg[1]]
+            local pb = target.rig.parts[seg[2]]
+            if pa and pb then
+                local sa = cam:WorldToViewportPoint(pa.Position)
+                local sb = cam:WorldToViewportPoint(pb.Position)
+                if sa.Z > 0 and sb.Z > 0 then
+                    line.From = Vector2.new(sa.X, sa.Y)
+                    line.To = Vector2.new(sb.X, sb.Y)
+                    line.Color = COLOR_SKELETON
+                    line.Thickness = 1.6
+                    line.Transparency = 0.9
+                    line.Visible = true
+                    shown = true
+                end
+            end
+        end
+        if not shown then
+            line.Visible = false
+        end
+    end
+
+    -- Name / distance
+    local midX = (left + right) * 0.5
+    local nameText, distText = entry.nameText, entry.distText
+    if state.showName then
+        nameText.Text = target.name
+        nameText.Position = Vector2.new(midX, top - 17)
+        nameText.Color = color
+        nameText.Visible = true
+    else
+        nameText.Visible = false
+    end
+    if state.showDistance then
+        distText.Text = string.format("%d studs", math.floor(target.distance + 0.5))
+        distText.Position = Vector2.new(midX, bottom + 4)
+        distText.Color = COLOR_DISTANCE
+        distText.Visible = true
+    else
+        distText.Visible = false
+    end
+
+    -- Health bar on the left edge
+    if state.showHealth then
+        local boxH = math.max(bottom - top, 8)
+        local barW = 3
+        local barX = left - 7
+        local frac = math.clamp(target.health / target.maxHealth, 0, 1)
+        entry.healthBg.Position = Vector2.new(barX - 1, top - 1)
+        entry.healthBg.Size = Vector2.new(barW + 2, boxH + 2)
+        entry.healthBg.Visible = true
+        entry.healthBar.Position = Vector2.new(barX, top + boxH * (1 - frac))
+        entry.healthBar.Size = Vector2.new(barW, math.max(boxH * frac, 1))
+        entry.healthBar.Color = COLOR_HEALTH
+        entry.healthBar.Visible = true
+    else
+        entry.healthBg.Visible = false
+        entry.healthBar.Visible = false
+    end
+end
+
+
+-- Mouse calibration ------------------------------------------------------------
+-- The camera follows real mouse deltas; the degrees turned per pixel depend on
+-- the user's Roblox mouse sensitivity, the current look mode and the game's
+-- ADS multiplier, so they are not hardcoded as truth:
+--   * FALLBACK below is the one clean hip-fire probe from this build
+--     (mousemoverel(80, 0) turned the camera 1.11 deg -> -0.01386 deg/px yaw;
+--     the pitch probe was noisier -> -0.01050 deg/px, same session, sens 1.0).
+--     The ADS fallback is twice the hip value (the camera-input module applies
+--     the ADS multiplier that way); it has NOT been probed live yet.
+--   * A passive learner refines both axes from the user's own mouse movement
+--     while the mouse is locked and no correction was injected.
+--   * A self-calibration nudges the mouse right/back and down/back once per
+--     input mode (hip / ADS) while the user is idle, waits for the camera to
+--     settle, checks the reverse nudge returns it, and only then locks the
+--     measured values in ("calibrated").
+local FALLBACK_SLOPES = {
+    hip = { yaw = -0.01386, pitch = -0.01050 },
+    ads = { yaw = -0.02772, pitch = -0.02100 },
+}
+
+local function freshSlope(mode)
+    local base = FALLBACK_SLOPES[mode]
+    return { yaw = base.yaw, pitch = base.pitch, source = "fallback", samples = 0 }
+end
+
+local calibration = {
+    slopes = { hip = freshSlope("hip"), ads = freshSlope("ads") },
+    calibrated = { hip = false, ads = false },
+    active = false,
+    fails = 0,
+    error = nil,
+    nextAttempt = 0,
+    mode = nil,
+}
+
+local function cameraAngles()
+    local lv = workspace.CurrentCamera.CFrame.LookVector
+    return math.deg(math.atan2(-lv.X, -lv.Z)), math.deg(math.asin(math.clamp(lv.Y, -1, 1)))
+end
+
+local function wrapDeg(a)
+    return (a + 180) % 360 - 180
+end
+
+-- isrbxactive() is exposed by Real; fall back to true when absent.
+local function activeWindow()
+    if type(isrbxactive) == "function" then
+        local ok, res = pcall(isrbxactive)
+        if ok then
+            return res == true
+        end
+    end
+    return true
+end
+
+local function waitCameraStable(settle, timeout)
+    local y, p = cameraAngles()
+    local since = os.clock()
+    local deadline = since + timeout
+    while os.clock() < deadline do
+        RunService.RenderStepped:Wait()
+        if not state.running then
+            return y, p, false
+        end
+        local ny, np = cameraAngles()
+        if math.abs(wrapDeg(ny - y)) > 0.002 or math.abs(np - p) > 0.002 then
+            y, p = ny, np
+            since = os.clock()
+        elseif os.clock() - since >= settle then
+            return y, p, true
+        end
+    end
+    return y, p, false
+end
+
+local function mouseLocked()
+    return UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter and activeWindow()
+end
+
+-- The camera's deg/px differs between hip fire and ADS, so a calibration only
+-- counts for the input mode it was measured in.
+local function currentMode()
+    return if LocalPlayer:GetAttribute("RobRunAiming") == true then "ads" else "hip"
+end
+
+-- Runs in its own thread. Returns (true, message) on success.
+local function calibrateOnce(mode)
+    if not mouseLocked() then
+        return false, "mouse not locked"
+    end
+    if currentMode() ~= mode then
+        return false, "input mode changed"
+    end
+    local nudge = if mode == "ads" then CAL_ADS_NUDGE else CAL_HIP_NUDGE
+
+    -- Let the camera settle first (ADS zooms/lerps into place for a moment).
+    local y0, p0, stable = waitCameraStable(CAL_SETTLE, CAL_TIMEOUT)
+    if not stable then
+        return false, "camera did not settle"
+    end
+    if not state.running then
+        return false, "stopped"
+    end
+    if not mouseLocked() then
+        return false, "mouse unlocked during calibration"
+    end
+    if currentMode() ~= mode then
+        return false, "input mode changed during calibration"
+    end
+
+    -- Yaw nudge: mouse right, settle, mouse back, settle.
+    mousemoverel(nudge, 0)
+    local y1, _, stableY1 = waitCameraStable(CAL_SETTLE, CAL_TIMEOUT)
+    if not stableY1 then
+        return false, "no yaw response"
+    end
+    if state.running and mouseLocked() then
+        mousemoverel(-nudge, 0)
+    end
+    local y2, p2, stableY2 = waitCameraStable(CAL_SETTLE, CAL_TIMEOUT)
+    if not stableY2 then
+        return false, "yaw nudge did not settle back"
+    end
+    if not state.running then
+        return false, "stopped"
+    end
+    if not mouseLocked() then
+        return false, "mouse unlocked during calibration"
+    end
+    if currentMode() ~= mode then
+        return false, "input mode changed during calibration"
+    end
+
+    -- Pitch nudge: mouse down, settle, mouse back, settle.
+    mousemoverel(0, nudge)
+    local _, p4, stableP4 = waitCameraStable(CAL_SETTLE, CAL_TIMEOUT)
+    if not stableP4 then
+        return false, "no pitch response"
+    end
+    if state.running and mouseLocked() then
+        mousemoverel(0, -nudge)
+    end
+    local _, p5, stableP5 = waitCameraStable(CAL_SETTLE, CAL_TIMEOUT)
+    if not stableP5 then
+        return false, "pitch nudge did not settle back"
+    end
+    if not state.running then
+        return false, "stopped"
+    end
+    if currentMode() ~= mode then
+        return false, "input mode changed during calibration"
+    end
+
+    local dyaw = wrapDeg(y1 - y0)
+    local dpitch = p4 - p2
+    local yawSlope = dyaw / nudge
+    local pitchSlope = dpitch / nudge
+    if math.abs(yawSlope) < 1e-4 or math.abs(yawSlope) > 0.6 then
+        return false, string.format("yaw slope out of range (%.5f deg/px)", yawSlope)
+    end
+    if math.abs(pitchSlope) < 1e-4 or math.abs(pitchSlope) > 0.6 then
+        return false, string.format("pitch slope out of range (%.5f deg/px)", pitchSlope)
+    end
+    -- Reverse nudge must bring the camera back; a large leftover means
+    -- something besides our nudge was moving the camera.
+    local yawResidual = wrapDeg(y2 - y0)
+    local pitchResidual = p5 - p2
+    if math.abs(yawResidual) > math.abs(dyaw) * 0.35 + 0.05 then
+        return false, string.format("yaw nudge did not return (residual %.3f deg)", yawResidual)
+    end
+    if math.abs(pitchResidual) > math.abs(dpitch) * 0.35 + 0.05 then
+        return false, string.format("pitch nudge did not return (residual %.3f deg)", pitchResidual)
+    end
+
+    calibration.slopes[mode] = {
+        yaw = yawSlope,
+        pitch = pitchSlope,
+        source = "calibrated",
+        samples = 0,
+    }
+    calibration.calibrated[mode] = true
+    return true, string.format("%s yaw=%.5f pitch=%.5f deg/px", mode, yawSlope, pitchSlope)
+end
+
+local function requestCalibration(mode)
+    if calibration.active then
+        return
+    end
+    calibration.active = true
+    calibration.mode = mode
+    task.spawn(function()
+        local ok, success, message = pcall(calibrateOnce, mode)
+        calibration.active = false
+        if ok and success then
+            calibration.fails = 0
+            calibration.error = nil
+            calibration.nextAttempt = os.clock() + 0.3
+        else
+            calibration.fails += 1
+            calibration.error = tostring(if ok then message else success)
+            -- Back off while the camera isn't responding (menu open, alt-tabbed,
+            -- knocked out, cutscene); retries stay automatic but get rarer.
+            calibration.nextAttempt = os.clock() + math.min(1.0 + calibration.fails * 0.5, 6.0)
+        end
+    end)
+end
+
+local function resetCalibration()
+    calibration.slopes = { hip = freshSlope("hip"), ads = freshSlope("ads") }
+    calibration.calibrated = { hip = false, ads = false }
+    calibration.fails = 0
+    calibration.error = nil
+    calibration.nextAttempt = 0
+end
+
+-- Passive learner: while the mouse is locked and the user is moving it (and we
+-- did not inject a correction on the previous frames), compare the camera's
+-- angular change against UserInputService:GetMouseDelta().
+local lastInjectAt = -10
+local prevYaw, prevPitch, prevAt, prevMode = nil, nil, 0, nil
+local lastMouseActivity = 0
+
+local function learnSlopes(now, locked)
+    local delta = UserInputService:GetMouseDelta()
+    local yaw, pitch = cameraAngles()
+    local mode = currentMode()
+    local usable = locked and activeWindow() and not calibration.active
+        and prevAt > 0 and now - prevAt <= 0.25 and prevMode == mode
+    if usable then
+        local dYaw = wrapDeg(yaw - prevYaw)
+        local dPitch = pitch - prevPitch
+        local moved = math.abs(delta.X) >= 0.5 or math.abs(delta.Y) >= 0.5
+        if moved then
+            lastMouseActivity = now
+        end
+        if now - lastInjectAt > 0.08 then
+            local cur = calibration.slopes[mode]
+            if cur and cur.source ~= "calibrated" then
+                local got = false
+                if math.abs(delta.X) >= 4 and math.abs(dYaw) >= 0.004 then
+                    local candidate = dYaw / delta.X
+                    if math.abs(candidate) >= 0.0005 and math.abs(candidate) <= 0.6 then
+                        cur.yaw += (candidate - cur.yaw) * 0.3
+                        got = true
+                    end
+                end
+                if math.abs(delta.Y) >= 4 and math.abs(dPitch) >= 0.004
+                    and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+                    local candidate = dPitch / delta.Y
+                    if math.abs(candidate) >= 0.0005 and math.abs(candidate) <= 0.6 then
+                        cur.pitch += (candidate - cur.pitch) * 0.3
+                        got = true
+                    end
+                end
+                if got then
+                    cur.samples += 1
+                    if cur.source == "fallback" and cur.samples >= 4 then
+                        cur.source = "learned"
+                    end
+                end
+            end
+        end
+    end
+    prevYaw, prevPitch, prevAt, prevMode = yaw, pitch, now, mode
+end
+
+-- Aim ---------------------------------------------------------------------------
+local aimLockId = nil
+local aimAccumX, aimAccumY = 0, 0
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local function aimPointVisible(origin, aimPoint, targetChar, localChar)
+    rayParams.FilterDescendantsInstances = { targetChar, localChar }
+    local result = workspace:Raycast(origin, aimPoint - origin, rayParams)
+    return result == nil
+end
+
+local function keyIsDown(name)
+    if type(name) ~= "string" or name == "" then
+        return false
+    end
+    if name == "MouseLeft" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    elseif name == "MouseRight" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+    elseif name:sub(1, 5) == "Mouse" then
+        return false
+    end
+    local ok, keyCode = pcall(function()
+        return Enum.KeyCode[name]
+    end)
+    return ok and keyCode ~= nil and UserInputService:IsKeyDown(keyCode)
+end
+
+local function updateFovCircle(cam)
+    if not canDraw or not fovCircle then
+        return
+    end
+    local show = state.running and state.aimEnabled and mouseLocked()
+    if not show then
+        if fovCircle.Visible then
+            fovCircle.Visible = false
+        end
+        return
+    end
+    local vp = cam.ViewportSize
+    fovCircle.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    fovCircle.Radius = state.fovRadius
+    fovCircle.Visible = true
+end
+
+local function updateAim(cam, targets, localChar, dt, now)
+    local locked = UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+    local ads = LocalPlayer:GetAttribute("RobRunAiming") == true
+    local mode = if ads then "ads" else "hip"
+
+    -- Measure the current mode's deg/px once while the mouse is locked and
+    -- still (and the player is not firing); never block the aim on it, the
+    -- fallback + passive learner are already active.
+    local idle = now - lastMouseActivity > 0.35
+        and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+        and not UserInputService:GetFocusedTextBox()
+        and not calibration.active
+    if state.aimEnabled and locked and idle and (now - lastMouseActivity > 0.35)
+        and not calibration.calibrated[mode] and now >= calibration.nextAttempt then
+        requestCalibration(mode)
+    end
+
+    local want = state.aimEnabled and locked and activeWindow() and state.running
+        and (keyIsDown(state.aimKey) or (state.assistOnAds and ads))
+    if not want then
+        aimLockId = nil
+        aimAccumX, aimAccumY = 0, 0
+        state.aimTarget = nil
+        return
+    end
+    if calibration.active then
+        return
+    end
+    local slope = calibration.slopes[mode]
+    if not slope then
+        return
+    end
+
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+
+    -- Keep the locked target while it is still valid and inside the circle;
+    -- otherwise pick the closest allowed target to the crosshair.
+    local target = nil
+    if aimLockId then
+        for _, t in ipairs(targets) do
+            if t.userId == aimLockId then
+                if aimAllowed(t) and t.distance <= state.maxDist and t.aimOnScreen
+                    and (t.aimScreen - center).Magnitude <= state.fovRadius then
+                    target = t
+                end
+                break
+            end
+        end
+        if not target then
+            aimLockId = nil
+        end
+    end
+    if not target then
+        local best = math.huge
+        for _, t in ipairs(targets) do
+            if t.aimOnScreen and t.distance <= state.maxDist and aimAllowed(t) then
+                local d = (t.aimScreen - center).Magnitude
+                if d <= state.fovRadius and d < best then
+                    if (not state.onlyVisible)
+                        or aimPointVisible(cam.CFrame.Position, t.aimWorld, t.char, localChar) then
+                        best = d
+                        target = t
+                    end
+                end
+            end
+        end
+        if target then
+            aimLockId = target.userId
+            aimAccumX, aimAccumY = 0, 0
+        end
+    end
+    state.aimTarget = if target then target.name else nil
+    if not target then
+        return
+    end
+
+    -- Angular error between the camera look vector and the aim point.
+    local camCF = cam.CFrame
+    local toTarget = target.aimWorld - camCF.Position
+    if toTarget.Magnitude < 1 then
+        return
+    end
+    local unit = toTarget.Unit
+    local x = unit:Dot(camCF.RightVector)
+    local y = unit:Dot(camCF.UpVector)
+    local z = unit:Dot(camCF.LookVector)
+    if z <= 0.05 then
+        return
+    end
+    local yawErr = math.deg(math.atan2(x, z))
+    local pitchErr = math.deg(math.atan2(y, z))
+    state.lastAimErrYaw = yawErr
+    state.lastAimErrPitch = pitchErr
+    if math.abs(yawErr) < AIM_DEADZONE_DEG then
+        yawErr = 0
+    end
+    if math.abs(pitchErr) < AIM_DEADZONE_DEG then
+        pitchErr = 0
+    end
+    if yawErr == 0 and pitchErr == 0 then
+        aimAccumX, aimAccumY = 0, 0
+        return
+    end
+
+    -- Proportional pull with a per-frame cap. Moving the mouse right lowers the
+    -- yaw angle (measured slope is negative), so to turn toward a positive yaw
+    -- error the mouse delta is (-yawErr) / slope.yaw. The measured pitch slope
+    -- is also negative (mouse down lowers the look vector), and a target above
+    -- the crosshair gives a positive pitch error, so the delta is
+    -- pitchErr / slope.pitch with the same sign convention.
+    local gain = math.clamp(dt * 60, 0.25, 2.5) / math.clamp(state.smoothness, 2, 12)
+    local dx = (-yawErr / slope.yaw) * gain
+    local dy = (pitchErr / slope.pitch) * gain
+    dx = math.clamp(dx, -AIM_MAX_STEP_PX, AIM_MAX_STEP_PX)
+    dy = math.clamp(dy, -AIM_MAX_STEP_PX, AIM_MAX_STEP_PX)
+
+    -- Whole pixels only; carry the fractional part to the next frame so tiny
+    -- corrections near the target still converge.
+    aimAccumX += dx
+    aimAccumY += dy
+    local stepX = math.floor(aimAccumX + 0.5)
+    local stepY = math.floor(aimAccumY + 0.5)
+    if stepX ~= 0 or stepY ~= 0 then
+        aimAccumX -= stepX
+        aimAccumY -= stepY
+        mousemoverel(stepX, stepY)
+        lastInjectAt = now
+    end
+end
+
+-- Frame loop ---------------------------------------------------------------------
+local connections = {}
+local function track(conn)
+    connections[#connections + 1] = conn
+    return conn
+end
+
+local function onRender(dt)
+    if not state.running then
+        return
+    end
+    local now = os.clock()
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local locked = UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+    learnSlopes(now, locked)
+    local lch = LocalPlayer.Character
+    local lhum = lch and lch:FindFirstChildOfClass("Humanoid")
+    local lroot = lch and lch:FindFirstChild("HumanoidRootPart")
+
+    if not lch or not lhum or not lroot or lhum.Health <= 0 then
+        for _, entry in pairs(espPools) do
+            hidePool(entry)
+        end
+        aimLockId = nil
+        state.aimTarget = nil
+        updateFovCircle(cam)
+        return
+    end
+
+    local targets = collectTargets(cam, LocalPlayer:GetAttribute("RobRunParty"), LocalPlayer:GetAttribute("RobRunRole"))
+
+    -- ESP
+    local seen = {}
+    if state.espEnabled and canDraw then
+        for _, t in ipairs(targets) do
+            if t.distance <= state.espDistance and espAllowed(t) then
+                seen[t.userId] = true
+                drawTarget(cam, t, now)
+            end
+        end
+    end
+    local stale = nil
+    for id, entry in pairs(espPools) do
+        if not seen[id] then
+            if now - (entry.lastSeen or 0) > ESP_FADE then
+                stale = stale or {}
+                stale[#stale + 1] = id
+            else
+                hidePool(entry)
+            end
+        end
+    end
+    if stale then
+        for _, id in ipairs(stale) do
+            removePool(espPools[id])
+            espPools[id] = nil
+        end
+    end
+
+    updateFovCircle(cam)
+    updateAim(cam, targets, lch, dt, now)
+end
+
+if canDraw then
+    fovCircle = Drawing.new("Circle")
+    fovCircle.Visible = false
+    fovCircle.Thickness = 1.5
+    fovCircle.Transparency = 0.85
+    fovCircle.Color = COLOR_FOV
+    fovCircle.Filled = false
+end
+
+track(RunService.RenderStepped:Connect(function(dt)
+    onRender(dt)
+end))
+
+-- API / cleanup --------------------------------------------------------------------
+local Window = nil
+
+local function stop()
+    if not state.running then
+        return
+    end
+    state.running = false
+    for _, conn in ipairs(connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    connections = {}
+    clearAllEsp()
+    if fovCircle then
+        pcall(function() fovCircle:Remove() end)
+        fovCircle = nil
+    end
+    aimLockId = nil
+    if Window then
+        if genv.SrUI and genv.SrUI.Window == Window then
+            genv.SrUI = nil
+        end
+        pcall(function() Window:Destroy() end)
+        Window = nil
+    end
+    if genv.SR_ESP and genv.SR_ESP.Stop == stop then
+        genv.SR_ESP = nil
+    end
+end
+
+local api = {
+    Stop = stop,
+    State = state,
+    Calibration = calibration,
+    Recalibrate = resetCalibration,
+    Debug = function()
+        local yawSlope, pitchSlope, source, samples = "?", "?", "?", 0
+        local s = calibration.slopes[if LocalPlayer:GetAttribute("RobRunAiming") == true then "ads" else "hip"]
+        if s then
+            yawSlope = string.format("%.5f", s.yaw)
+            pitchSlope = string.format("%.5f", s.pitch)
+            source = tostring(s.source)
+            samples = s.samples or 0
+        end
+        return string.format(
+            "running=%s aim=%s esp=%s target=%s err=%.2f/%.2f yawSlope=%s pitchSlope=%s src=%s n=%d cal=%s fails=%d errCal=%s",
+            tostring(state.running), tostring(state.aimEnabled), tostring(state.espEnabled),
+            tostring(state.aimTarget), state.lastAimErrYaw, state.lastAimErrPitch,
+            yawSlope, pitchSlope, source, samples,
+            tostring(calibration.active), calibration.fails, tostring(calibration.error)
+        )
+    end,
+}
+genv.SR_ESP = api
+print("[larp.cc] Steal And Run soft aim + ESP loaded on place " .. tostring(game.PlaceId) .. " v" .. tostring(game.PlaceVersion))
+
+-- Menu (WindUI, same Midnight Purple theme as the other larp.cc menus) -------------
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
+local loaded, WindUI = pcall(function()
+    local chunk = loadstring(game:HttpGet(WINDUI_URL))
+    assert(type(chunk) == "function", "WindUI loader did not return a function")
+    return chunk()
+end)
+if not loaded or type(WindUI) ~= "table" then
+    warn("[larp.cc] WindUI failed to load, engine is still active: " .. tostring(WindUI))
+    return
+end
+
+local okUI, uiError = pcall(function()
+    WindUI:SetNotificationLower(true)
+
+    local midnightTheme = {
+        Name = "MidnightPurple",
+        Accent = Color3.fromHex("#A855F7"),
+        Dialog = Color3.fromHex("#100D1C"),
+        Outline = Color3.fromHex("#292238"),
+        Text = Color3.fromHex("#EDE9F5"),
+        Placeholder = Color3.fromHex("#8E85A6"),
+        Background = Color3.fromHex("#090711"),
+        Button = Color3.fromHex("#A855F7"),
+        Icon = Color3.fromHex("#C4B5FD"),
+        Toggle = Color3.fromHex("#A855F7"),
+        Slider = Color3.fromHex("#A855F7"),
+        Checkbox = Color3.fromHex("#A855F7"),
+        PanelBackground = Color3.fromHex("#FFFFFF"),
+        PanelBackgroundTransparency = 1,
+        SliderIcon = Color3.fromHex("#C4B5FD"),
+        Primary = Color3.fromHex("#A855F7"),
+        LabelBackground = Color3.fromHex("#090711"),
+        LabelBackgroundTransparency = 0.25,
+        ElementBackground = Color3.fromHex("#191526"),
+        ElementBackgroundTransparency = 0,
+        TabBackgroundHover = Color3.fromHex("#A855F7"),
+        TabBackgroundHoverTransparency = 0.92,
+        TabBackgroundActive = Color3.fromHex("#A855F7"),
+        TabBackgroundActiveTransparency = 0.86,
+        TabBorder = Color3.fromHex("#A855F7"),
+        TabBorderTransparencyActive = 0.5,
+        TabTextTransparency = 0.42,
+        TabTextTransparencyActive = 0,
+        TabIconTransparency = 0.45,
+        TabIconTransparencyActive = 0.05,
+    }
+    WindUI:AddTheme(midnightTheme)
+    WindUI:SetTheme("MidnightPurple")
+
+    local WINDOW_W = 600
+    local SIDEBAR_W = 188
+    local LOGO_SIZE = 30
+    -- Custom top-left logo: the same larp.cc logo PNG the Realistic Basketball
+    -- menu uses, read from Real's workspace (the folder isfile/getcustomasset
+    -- see). A Roblox asset ID can be set instead via LOGO_ASSET_ID, and if no
+    -- file or asset exists the default lucide icon stays.
+    local LOGO_ASSET_ID = nil -- e.g. "rbxassetid://1234567890"
+    local LOGO_CANDIDATES = {
+        "larp.cc/assets/logo.png",
+        "larp.cc/logo.png",
+        "larp_logo.png",
+    }
+
+    Window = WindUI:CreateWindow({
+        Title = "larp.cc",
+        Author = "Steal And Run | v" .. tostring(game.PlaceVersion),
+        Icon = "crosshair",
+        Folder = "larp.cc",
+        Size = UDim2.fromOffset(WINDOW_W, 520),
+        MinSize = Vector2.new(480, 360),
+        SideBarWidth = SIDEBAR_W,
+        Theme = "MidnightPurple",
+        Resizable = false,
+        ToggleKeybind = Enum.KeyCode.RightShift,
+        IgnoreAlerts = true,
+        User = { Enabled = false },
+    })
+
+    local mainFrame = Window.UIElements.Main
+    local topbar = Window.UIElements and mainFrame and mainFrame.Main and mainFrame.Main.Topbar
+    local titleLabel = topbar and topbar.Left and topbar.Left.Title and topbar.Left.Title:FindFirstChild("Title")
+    if titleLabel and titleLabel:IsA("TextLabel") then
+        titleLabel.RichText = true
+        titleLabel.Text = '<font color="#FFFFFF">larp</font><font color="#A855F7">.cc</font>'
+    end
+
+    -- Custom top-left logo: swaps WindUI's topbar icon for the larp.cc PNG.
+    -- The file is looked up again while the menu is open, so dropping or
+    -- replacing the PNG in Real's workspace shows up without a reload.
+    local appliedLogoSource = nil
+    local appliedLogoStamp = nil
+    local appliedLogoAsset = nil
+
+    local function resolveLogo()
+        if type(LOGO_ASSET_ID) == "string" and LOGO_ASSET_ID ~= "" then
+            return LOGO_ASSET_ID, "asset", LOGO_ASSET_ID
+        end
+        if type(isfile) == "function" and type(getcustomasset) == "function" then
+            for _, path in ipairs(LOGO_CANDIDATES) do
+                local okFile, exists = pcall(isfile, path)
+                if okFile and exists then
+                    local stamp = path
+                    if type(readfile) == "function" then
+                        local okRead, bytes = pcall(readfile, path)
+                        if okRead and type(bytes) == "string" then
+                            stamp = path .. ":" .. tostring(#bytes) .. ":" .. tostring(bytes:sub(1, 64))
+                        end
+                    end
+                    if stamp == appliedLogoStamp then
+                        return appliedLogoAsset, "file", stamp
+                    end
+                    local okAsset, asset = pcall(getcustomasset, path)
+                    if okAsset and type(asset) == "string" and asset ~= "" then
+                        return asset, "file", stamp
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function findIconFrame()
+        if not (topbar and topbar.Left) then
+            return nil
+        end
+        for _, child in ipairs(topbar.Left:GetChildren()) do
+            if child:IsA("Frame") and child ~= (titleLabel and titleLabel.Parent)
+                and child:FindFirstChildWhichIsA("ImageLabel", true) then
+                return child
+            end
+        end
+        return nil
+    end
+
+    local function applyLogo()
+        local logoAsset, logoSource, logoStamp = resolveLogo()
+        if not (logoAsset and logoSource) then
+            return false
+        end
+        local iconFrame = findIconFrame()
+        if not iconFrame then
+            return false
+        end
+        if appliedLogoStamp == logoStamp and iconFrame:FindFirstChild("larp.cc.Logo") then
+            return true
+        end
+        for _, d in ipairs(iconFrame:GetDescendants()) do
+            if d:IsA("ImageLabel") then
+                d.Visible = false
+            end
+        end
+        iconFrame.Size = UDim2.fromOffset(LOGO_SIZE, LOGO_SIZE)
+        local logo = iconFrame:FindFirstChild("larp.cc.Logo")
+        if logo and logo:IsA("ImageLabel") then
+            logo:Destroy()
+        end
+        logo = Instance.new("ImageLabel")
+        logo.Name = "larp.cc.Logo"
+        logo.BackgroundTransparency = 1
+        logo.Image = logoAsset
+        logo.Size = UDim2.fromScale(1, 1)
+        logo.AnchorPoint = Vector2.new(0.5, 0.5)
+        logo.Position = UDim2.fromScale(0.5, 0.5)
+        logo.ScaleType = Enum.ScaleType.Fit
+        logo.ZIndex = iconFrame.ZIndex + 1
+        logo.Parent = iconFrame
+        appliedLogoSource = logoSource
+        appliedLogoStamp = logoStamp
+        appliedLogoAsset = logoAsset
+        print("[larp.cc] custom topbar logo loaded (" .. logoSource .. ")")
+        return true
+    end
+
+    if not applyLogo() then
+        -- WindUI creates the topbar icon frame in a task.spawn; retry once.
+        task.defer(function()
+            pcall(applyLogo)
+        end)
+    end
+
+    task.spawn(function()
+        while state.running and Window do
+            pcall(applyLogo)
+            task.wait(2)
+        end
+    end)
+
+    -- Sidebar panel: #100D1C card with a #292238 hairline border (same chrome
+    -- as the other larp.cc menus).
+    local sidebarBackdrop = Instance.new("Frame")
+    sidebarBackdrop.Name = "larp.cc.Sidebar"
+    sidebarBackdrop.BackgroundColor3 = Color3.fromHex("#100D1C")
+    sidebarBackdrop.BackgroundTransparency = 0
+    sidebarBackdrop.BorderSizePixel = 0
+    sidebarBackdrop.Position = UDim2.fromOffset(6, 58)
+    sidebarBackdrop.Size = UDim2.new(0, SIDEBAR_W - 12, 1, -64)
+    sidebarBackdrop.ZIndex = 3
+    sidebarBackdrop.Active = false
+    local sidebarCorner = Instance.new("UICorner")
+    sidebarCorner.CornerRadius = UDim.new(0, 14)
+    sidebarCorner.Parent = sidebarBackdrop
+    local sidebarStroke = Instance.new("UIStroke")
+    sidebarStroke.Color = Color3.fromHex("#292238")
+    sidebarStroke.Thickness = 1
+    sidebarStroke.Transparency = 0.15
+    sidebarStroke.Parent = sidebarBackdrop
+    sidebarBackdrop.Parent = mainFrame
+
+    local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
+    local EspTab = Window:Tab({ Title = "ESP", Icon = "eye" })
+
+    -- Aimbot tab ----------------------------------------------------------------
+    AimTab:Paragraph({
+        Title = "Legit soft aim",
+        Desc = "Pulls the real mouse toward the target with mousemoverel. Hold the aim key (right mouse, which is also the game's ADS). Each mode (hip / ADS) calibrates itself once with two tiny mouse nudges; wait a moment on first use. Run Recalibrate after changing Roblox mouse sensitivity or camera settings.",
+    })
+
+    AimTab:Toggle({
+        Title = "Enable soft aim",
+        Desc = "Master switch for the aim assist and the FOV circle",
+        Icon = "crosshair",
+        Value = state.aimEnabled,
+        Callback = function(enabled)
+            state.aimEnabled = enabled
+            if not enabled then
+                aimLockId = nil
+            end
+        end,
+    })
+
+    AimTab:Keybind({
+        Title = "Aim key (hold)",
+        Desc = "Default MouseRight = the game's right-click ADS. Pick MouseLeft for hip aim without ADS.",
+        Value = state.aimKey,
+        Callback = function(key)
+            state.aimKey = key
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Assist while ADS",
+        Desc = "Also assist whenever the game's own aiming state (RobRunAiming) is active",
+        Icon = "zap",
+        Value = state.assistOnAds,
+        Callback = function(v)
+            state.assistOnAds = v
+        end,
+    })
+
+    AimTab:Slider({
+        Title = "FOV radius",
+        Desc = "Pixels around the crosshair where targets are picked",
+        Value = { Min = 20, Max = 300, Default = state.fovRadius },
+        Step = 5,
+        Callback = function(v)
+            state.fovRadius = v
+        end,
+    })
+
+    AimTab:Slider({
+        Title = "Smoothing",
+        Desc = "Higher = slower, more human pull (2 fast .. 12 slow)",
+        Value = { Min = 2, Max = 12, Default = state.smoothness },
+        Step = 1,
+        Callback = function(v)
+            state.smoothness = v
+        end,
+    })
+
+    AimTab:Slider({
+        Title = "Max aim distance",
+        Desc = "Studs; farther targets are ignored by the aim assist",
+        Value = { Min = 30, Max = 400, Default = state.maxDist },
+        Step = 10,
+        Callback = function(v)
+            state.maxDist = v
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Prefer head",
+        Desc = "Aim at the head instead of the upper torso",
+        Value = state.preferHead,
+        Callback = function(v)
+            state.preferHead = v
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Only when visible",
+        Desc = "Skip targets whose aim point is behind geometry (camera raycast, checked when picking)",
+        Value = state.onlyVisible,
+        Callback = function(v)
+            state.onlyVisible = v
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Ignore teammates",
+        Desc = "Skip players sharing your RobRunParty",
+        Value = state.aimIgnoreTeammates,
+        Callback = function(v)
+            state.aimIgnoreTeammates = v
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Ignore surrendered",
+        Desc = "Skip players with RobRunSurrender set",
+        Value = state.aimIgnoreSurrendered,
+        Callback = function(v)
+            state.aimIgnoreSurrendered = v
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Only hostile roles",
+        Desc = "Only aim at opposite RobRunRole pairs (Cop vs Robber); off = anyone not filtered above",
+        Value = state.hostileOnly,
+        Callback = function(v)
+            state.hostileOnly = v
+        end,
+    })
+
+    AimTab:Button({
+        Title = "Recalibrate mouse",
+        Desc = "Run after changing Roblox mouse sensitivity or camera/ADS settings",
+        Icon = "hand",
+        Callback = function()
+            resetCalibration()
+            if WindUI and WindUI.Notify then
+                WindUI:Notify({
+                    Title = "larp.cc",
+                    Content = "Mouse calibration cleared; the next locked frame measures it again",
+                    Icon = "circle-check",
+                    Duration = 3,
+                })
+            end
+        end,
+    })
+
+    -- ESP tab --------------------------------------------------------------------
+    EspTab:Paragraph({
+        Title = "ESP colours",
+        Desc = "Red = hostile role, green = teammate / party, lavender = neutral. The health bar sits on the left edge of the box. Boxes are built from the R15 rig parts, not the inflating RobRunBody mesh model.",
+    })
+
+    EspTab:Toggle({
+        Title = "Enable ESP",
+        Desc = "Box, skeleton, name, distance and health",
+        Icon = "eye",
+        Value = state.espEnabled,
+        Callback = function(enabled)
+            state.espEnabled = enabled
+        end,
+    })
+
+    EspTab:Slider({
+        Title = "ESP distance",
+        Desc = "Studs; farther players are not drawn",
+        Value = { Min = 50, Max = 800, Default = state.espDistance },
+        Step = 25,
+        Callback = function(v)
+            state.espDistance = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Box",
+        Value = state.showBox,
+        Callback = function(v)
+            state.showBox = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Skeleton",
+        Value = state.showSkeleton,
+        Callback = function(v)
+            state.showSkeleton = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Name",
+        Value = state.showName,
+        Callback = function(v)
+            state.showName = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Distance",
+        Value = state.showDistance,
+        Callback = function(v)
+            state.showDistance = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Health bar",
+        Value = state.showHealth,
+        Callback = function(v)
+            state.showHealth = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Show teammates",
+        Desc = "Draw party members too (green)",
+        Value = state.showTeammates,
+        Callback = function(v)
+            state.showTeammates = v
+        end,
+    })
+
+    EspTab:Toggle({
+        Title = "Show surrendered",
+        Value = state.showSurrendered,
+        Callback = function(v)
+            state.showSurrendered = v
+        end,
+    })
+
+    -- Sidebar layout pass: WindUI sizes the tab list against the raw sidebar
+    -- width even though the scroller is padded on both sides; recompute the
+    -- sidebar width and lay the two tab pills out inside the card.
+    local TOPBAR_H = (Window.Topbar and Window.Topbar.Height) or 52
+    local SIDEBAR_MIN, SIDEBAR_MAX = 164, 220
+    local SIDEBAR_INSET_X = 14
+    local SIDEBAR_PAD_TOP = 18
+    local SIDEBAR_PAD_BOTTOM = 14
+    local TAB_GAP = 8
+
+    local sidebar = Window.UIElements.SideBar
+    local sidebarContainer = Window.UIElements.SideBarContainer
+    local mainBar = Window.UIElements.MainBar
+    local tabList = sidebar and sidebar:FindFirstChild("Frame")
+
+    local function layoutSidebar()
+        if not (Window and mainFrame and mainFrame.Parent ~= nil
+            and sidebar and sidebarContainer and mainBar and tabList) then
+            return
+        end
+        local windowW = mainFrame.Size.X.Offset
+        if windowW <= 0 then
+            windowW = WINDOW_W
+        end
+        local sidebarW = math.clamp(math.floor(windowW * 0.32 + 0.5), SIDEBAR_MIN, SIDEBAR_MAX)
+        Window.SideBarWidth = sidebarW
+        sidebarContainer.Size = UDim2.new(0, sidebarW, 1, -TOPBAR_H)
+        mainBar.Size = UDim2.new(1, -sidebarW, 1, -TOPBAR_H)
+        sidebarBackdrop.Position = UDim2.fromOffset(6, TOPBAR_H + 6)
+        sidebarBackdrop.Size = UDim2.new(0, sidebarW - 12, 1, -(TOPBAR_H + 12))
+
+        local sidePad = sidebar:FindFirstChildOfClass("UIPadding")
+        if sidePad then
+            sidePad.PaddingLeft = UDim.new(0, SIDEBAR_INSET_X)
+            sidePad.PaddingRight = UDim.new(0, SIDEBAR_INSET_X)
+            sidePad.PaddingTop = UDim.new(0, SIDEBAR_PAD_TOP)
+            sidePad.PaddingBottom = UDim.new(0, SIDEBAR_PAD_BOTTOM)
+        end
+        tabList.Size = UDim2.new(1, -SIDEBAR_INSET_X * 2, 0, 0)
+        local listPad = tabList:FindFirstChildOfClass("UIPadding")
+        if listPad then
+            listPad.PaddingTop = UDim.new(0, 0)
+            listPad.PaddingBottom = UDim.new(0, 0)
+            listPad.PaddingLeft = UDim.new(0, 0)
+            listPad.PaddingRight = UDim.new(0, 0)
+        end
+        local listLayout = tabList:FindFirstChildOfClass("UIListLayout")
+        if listLayout then
+            listLayout.Padding = UDim.new(0, TAB_GAP)
+            listLayout.FillDirection = Enum.FillDirection.Vertical
+            listLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+            listLayout.VerticalAlignment = Enum.VerticalAlignment.Top
+        end
+        for _, tab in ipairs({ AimTab, EspTab }) do
+            local pill = tab and tab.UIElements and tab.UIElements.Main
+            if pill then
+                pill.Size = UDim2.new(1, 0, 0, 0)
+            end
+        end
+    end
+    layoutSidebar()
+    track(mainFrame:GetPropertyChangedSignal("Size"):Connect(function()
+        if not state.running then
+            return
+        end
+        layoutSidebar()
+    end))
+
+    Window:SelectTab(1)
+
+    genv.SrUI = {
+        Window = Window,
+        AimTab = AimTab,
+        EspTab = EspTab,
+    }
+end)
+
+if not okUI then
+    warn("[larp.cc] Steal And Run UI error (engine still active): " .. tostring(uiError))
+end
