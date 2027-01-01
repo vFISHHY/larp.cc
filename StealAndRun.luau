@@ -12,11 +12,13 @@
 --     that rig in some poses (a live probe saw the R15 Head 5 studs above the
 --     root), so ESP boxes and aim points follow the RobRunBody bones instead.
 --     The R15 parts are only a fallback when a character has no RobRunBody.
---   * Targets are led by their tracked root velocity in updateAim. The soft
---     aim pull is a proportional controller and trails a moving target by
---     about (smoothness - 1) / 60 seconds; the lead cancels that lag, so the
---     camera settles on the real hit point instead of behind fast players
---     and cars.
+--   * Targets are led by their tracked root velocity in collectTargets. The
+--     soft aim pull is a proportional controller and trails a moving target
+--     by about (smoothness - 1) / 60 seconds; the lead cancels that lag plus
+--     about one frame of input latency (predictionLead), so the camera
+--     settles on the real hit point instead of behind fast players and cars.
+--     Extra lead beyond that points ahead of a hitscan target, so the default
+--     stays at one frame.
 --   * The game locks the mouse to the centre (MouseBehavior.LockCenter) while
 --     in play; a mousemoverel(80, 0) nudge rotated the camera yaw by about
 --     1.11 degrees (signed slope ~ -0.0139 deg/px at hip fire, sensitivity 1),
@@ -85,6 +87,11 @@ local state = {
     assistOnAds = true,
     fovRadius = 90,
     smoothness = 4,
+    -- The proportional pull trails a moving target by roughly
+    -- (smoothness - 1) / 60 s; the default extra lead adds about one frame of
+    -- input latency on top. Kept small on purpose: the shot ray is hitscan
+    -- against the target's current bone positions, so a large lead would make
+    -- the camera sit ahead of the body.
     maxDist = 180,
     onlyVisible = false,
     aimIgnoreTeammates = true,
@@ -459,8 +466,9 @@ local function collectTargets(cam, localParty, localRole, now)
                         local aimPoint = aimWorld
                         local leadTime = 0
                         if state.prediction and speed >= AIM_PREDICT_MIN_SPEED then
-                            leadTime = math.clamp((state.smoothness - 1) / 60, 0, 0.25)
-                                + math.max(state.predictionLead, 0)
+                            local smooth = math.clamp(tonumber(state.smoothness) or 4, 2, 12)
+                            local extraLead = math.clamp(tonumber(state.predictionLead) or 0, 0, 0.5)
+                            leadTime = math.clamp((smooth - 1) / 60, 0, 0.25) + extraLead
                             local shift = math.min(speed * leadTime, AIM_PREDICT_MAX_SHIFT)
                             local scale = shift / speed
                             aimPoint = aimPoint + Vector3.new(vx * scale, vy * scale, vz * scale)
@@ -1129,7 +1137,7 @@ local function updateAim(cam, targets, localChar, dt, now)
     -- is also negative (mouse down lowers the look vector), and a target above
     -- the crosshair gives a positive pitch error, so the delta is
     -- pitchErr / slope.pitch with the same sign convention.
-    local gain = math.clamp(dt * 60, 0.25, 2.5) / math.clamp(state.smoothness, 2, 12)
+    local gain = math.clamp(dt * 60, 0.25, 2.5) / math.clamp(tonumber(state.smoothness) or 4, 2, 12)
     local dx = (-yawErr / slope.yaw) * gain
     local dy = (pitchErr / slope.pitch) * gain
     dx = math.clamp(dx, -AIM_MAX_STEP_PX, AIM_MAX_STEP_PX)
@@ -1600,7 +1608,7 @@ local okUI, uiError = pcall(function()
 
     AimTab:Slider({
         Title = "Prediction lead",
-        Desc = "Extra seconds of lead on top of the automatic pull-lag compensation. 0.02 covers about one frame of input latency; raise it if very fast targets are still trailed, lower it to 0 if shots land ahead",
+        Desc = "Extra lead on top of the automatic pull-lag compensation. 0.02 cancels about one frame of input latency; raise it slightly for high ping, lower it to 0 if shots land ahead of fast targets",
         Value = { Min = 0, Max = 0.3, Default = state.predictionLead },
         Step = 0.01,
         Callback = function(v)
