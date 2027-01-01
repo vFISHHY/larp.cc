@@ -533,14 +533,19 @@ end
 --   * FALLBACK below is the one clean hip-fire probe from this build
 --     (mousemoverel(80, 0) turned the camera 1.11 deg -> -0.01386 deg/px yaw;
 --     the pitch probe was noisier -> -0.01050 deg/px, same session, sens 1.0).
---     The ADS fallback is twice the hip value (the camera-input module applies
+--   * The ADS fallback is twice the hip value (the camera-input module applies
 --     the ADS multiplier that way); it has NOT been probed live yet.
---   * A passive learner refines both axes from the user's own mouse movement
---     while the mouse is locked and no correction was injected.
 --   * A self-calibration nudges the mouse right/back and down/back once per
 --     input mode (hip / ADS) while the user is idle, waits for the camera to
 --     settle, checks the reverse nudge returns it, and only then locks the
---     measured values in ("calibrated").
+--     measured values in ("calibrated"). It runs at most once per mode and
+--     only while the mouse is locked and still; the fallback is used until
+--     then so the aim never waits on it.
+--   * A passive estimator was tried during testing and removed: sampling
+--     GetMouseDelta() once per frame against the camera's rotation gave
+--     slopes ~2.8x too steep (sampling misalignment with the camera step),
+--     which made the pull just slower. The controlled nudge is the source
+--     of truth.
 local FALLBACK_SLOPES = {
     hip = { yaw = -0.01386, pitch = -0.01050 },
     ads = { yaw = -0.02772, pitch = -0.02100 },
@@ -741,55 +746,19 @@ local function resetCalibration()
     calibration.nextAttempt = 0
 end
 
--- Passive learner: while the mouse is locked and the user is moving it (and we
--- did not inject a correction on the previous frames), compare the camera's
--- angular change against UserInputService:GetMouseDelta().
-local lastInjectAt = -10
-local prevYaw, prevPitch, prevAt, prevMode = nil, nil, 0, nil
+-- Idle detection for the nudge calibration: track user mouse motion only while
+-- the mouse is locked, so opening the map or sitting in a menu never triggers
+-- a calibration nudge.
 local lastMouseActivity = 0
 
-local function learnSlopes(now, locked)
-    local delta = UserInputService:GetMouseDelta()
-    local yaw, pitch = cameraAngles()
-    local mode = currentMode()
-    local usable = locked and activeWindow() and not calibration.active
-        and prevAt > 0 and now - prevAt <= 0.25 and prevMode == mode
-    if usable then
-        local dYaw = wrapDeg(yaw - prevYaw)
-        local dPitch = pitch - prevPitch
-        local moved = math.abs(delta.X) >= 0.5 or math.abs(delta.Y) >= 0.5
-        if moved then
-            lastMouseActivity = now
-        end
-        if now - lastInjectAt > 0.08 then
-            local cur = calibration.slopes[mode]
-            if cur and cur.source ~= "calibrated" then
-                local got = false
-                if math.abs(delta.X) >= 4 and math.abs(dYaw) >= 0.004 then
-                    local candidate = dYaw / delta.X
-                    if math.abs(candidate) >= 0.0005 and math.abs(candidate) <= 0.6 then
-                        cur.yaw += (candidate - cur.yaw) * 0.3
-                        got = true
-                    end
-                end
-                if math.abs(delta.Y) >= 4 and math.abs(dPitch) >= 0.004
-                    and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-                    local candidate = dPitch / delta.Y
-                    if math.abs(candidate) >= 0.0005 and math.abs(candidate) <= 0.6 then
-                        cur.pitch += (candidate - cur.pitch) * 0.3
-                        got = true
-                    end
-                end
-                if got then
-                    cur.samples += 1
-                    if cur.source == "fallback" and cur.samples >= 4 then
-                        cur.source = "learned"
-                    end
-                end
-            end
-        end
+local function trackMouseActivity(now, locked)
+    if not locked then
+        return
     end
-    prevYaw, prevPitch, prevAt, prevMode = yaw, pitch, now, mode
+    local delta = UserInputService:GetMouseDelta()
+    if math.abs(delta.X) >= 0.5 or math.abs(delta.Y) >= 0.5 then
+        lastMouseActivity = now
+    end
 end
 
 -- Aim ---------------------------------------------------------------------------
@@ -847,7 +816,7 @@ local function updateAim(cam, targets, localChar, dt, now)
 
     -- Measure the current mode's deg/px once while the mouse is locked and
     -- still (and the player is not firing); never block the aim on it, the
-    -- fallback + passive learner are already active.
+    -- fallback slope is already active.
     local idle = now - lastMouseActivity > 0.35
         and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
         and not UserInputService:GetFocusedTextBox()
@@ -967,7 +936,6 @@ local function updateAim(cam, targets, localChar, dt, now)
         aimAccumX -= stepX
         aimAccumY -= stepY
         mousemoverel(stepX, stepY)
-        lastInjectAt = now
     end
 end
 
@@ -988,7 +956,7 @@ local function onRender(dt)
         return
     end
     local locked = UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
-    learnSlopes(now, locked)
+    trackMouseActivity(now, locked)
     local lch = LocalPlayer.Character
     local lhum = lch and lch:FindFirstChildOfClass("Humanoid")
     local lroot = lch and lch:FindFirstChild("HumanoidRootPart")
