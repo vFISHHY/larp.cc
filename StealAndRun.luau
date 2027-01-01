@@ -1587,10 +1587,16 @@ local okUI, uiError = pcall(function()
         local nx = math.clamp(pos.X, 0, math.max(0, vp.X - size.X))
         local ny = math.clamp(pos.Y, 0, math.max(0, vp.Y - size.Y))
         if math.abs(nx - pos.X) > 0.5 or math.abs(ny - pos.Y) > 0.5 then
+            -- Shift by the pixel delta, keeping the scale part untouched:
+            -- WindUI parents the frame under a Folder, so recomputing the
+            -- absolute offset from AnchorPoint alone loses the GUI inset.
+            local rel = mainFrame.Position
+            local dx = nx - pos.X
+            local dy = ny - pos.Y
             clampingWindow = true
-            mainFrame.Position = UDim2.fromOffset(
-                nx + size.X * mainFrame.AnchorPoint.X,
-                ny + size.Y * mainFrame.AnchorPoint.Y
+            mainFrame.Position = UDim2.new(
+                rel.X.Scale, math.floor(rel.X.Offset + dx + 0.5),
+                rel.Y.Scale, math.floor(rel.Y.Offset + dy + 0.5)
             )
             task.defer(function()
                 clampingWindow = false
