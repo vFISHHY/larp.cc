@@ -3,10 +3,20 @@
 -- Place 111313198658501, observed placeVersion 1637 (probed live 2027-01-01).
 --
 -- Runtime facts this script is built on (all observed on that build):
---   * Characters are standard R15 rigs (Head, Upper/LowerTorso, arms, hands,
---     legs, feet). A visual-only "RobRunBody" child model sits under the
---     character and inflates Model:GetBoundingBox, so the ESP box is built
---     from the 15 real R15 parts instead.
+--   * Characters carry a "RobRunBody" model with an animated bone rig that
+--     the game's own hit test uses (ReplicatedFirst.RobRunShared.RobRunBodyShots):
+--       head sphere   M_head_1_jnt (+0.16 along its X axis), squared radius 0.17682
+--       body capsule  M_spine_1_jnt .. lerp(M_spine_3_jnt, M_neck_jnt, 0.25), radius 0.754
+--       leg capsules  L/R_leg_1_jnt -> L/R_leg_2_jnt -> L/R_foot_1_jnt, radius 0.3625
+--     The standard R15 parts are still present but can stretch far away from
+--     that rig in some poses (a live probe saw the R15 Head 5 studs above the
+--     root), so ESP boxes and aim points follow the RobRunBody bones instead.
+--     The R15 parts are only a fallback when a character has no RobRunBody.
+--   * Targets are led by their tracked root velocity in updateAim. The soft
+--     aim pull is a proportional controller and trails a moving target by
+--     about (smoothness - 1) / 60 seconds; the lead cancels that lag, so the
+--     camera settles on the real hit point instead of behind fast players
+--     and cars.
 --   * The game locks the mouse to the centre (MouseBehavior.LockCenter) while
 --     in play; a mousemoverel(80, 0) nudge rotated the camera yaw by about
 --     1.11 degrees (signed slope ~ -0.0139 deg/px at hip fire, sensitivity 1),
@@ -50,7 +60,17 @@ local LocalPlayer = Players.LocalPlayer
 -- These are the only fixed performance constants; every camera sensitivity
 -- value is measured at runtime (see "Mouse calibration" below).
 local AIM_DEADZONE_DEG = 0.02  -- residual angular error treated as on target
-local AIM_MAX_STEP_PX = 24     -- hard cap on pixels pushed in one frame
+local AIM_MAX_STEP_PX = 100    -- hard cap on pixels pushed in one frame
+local AIM_PREDICT_MIN_SPEED = 1.5 -- studs/s below which the target counts as still
+local AIM_PREDICT_MAX_SHIFT = 14 -- studs cap on how far the lead may move the aim point
+local VEL_SMOOTH = 0.06        -- seconds; smoothing time constant for target velocity
+local VEL_MAX_SPEED = 200      -- studs/s; larger jumps count as a teleport and reset velocity
+local VEL_STALE = 0.35         -- seconds without a sample before a track restarts
+local BOUNDS_MAX_OFFSET = 5.0  -- studs; bone farther than this from the root is ignored (live rig stays within ~4.1)
+local BOUNDS_MIN_DY = -4.2     -- studs; lowest plausible bone offset below the root
+local BOUNDS_MAX_DY = 2.8      -- studs; highest plausible bone offset above the root
+local BOUNDS_MIN_Z = 0.35      -- view-space depth below which a point is not projected
+local BOX_PAD_RADIUS = 0.42    -- studs; padding around the bone centre line for the ESP box
 local CAL_HIP_NUDGE = 60       -- px for the calibration nudge at hip fire
 local CAL_ADS_NUDGE = 18       -- px for the calibration nudge while ADS
 local CAL_SETTLE = 0.10        -- seconds the camera must hold still
@@ -71,6 +91,8 @@ local state = {
     aimIgnoreSurrendered = true,
     hostileOnly = false,
     preferHead = true,
+    prediction = true,
+    predictionLead = 0.02,
     -- esp
     espEnabled = true,
     espDistance = 300,
@@ -84,6 +106,10 @@ local state = {
     -- status
     lastAimErrYaw = 0,
     lastAimErrPitch = 0,
+    lastTrueErrYaw = 0,
+    lastTrueErrPitch = 0,
+    lastTargetSpeed = 0,
+    lastLead = 0,
     aimTarget = nil,
 }
 
@@ -97,6 +123,37 @@ local COLOR_HEALTH = Color3.fromRGB(88, 214, 132)
 local COLOR_FOV = Color3.fromRGB(168, 85, 247)
 
 -- Rig data --------------------------------------------------------------------
+-- RobRunBody bone rig (what the game's own hit test uses).
+local BODY_BONES = {
+    "mainRigBody",
+    "M_spine_1_jnt", "M_spine_2_jnt", "M_spine_3_jnt", "M_neck_jnt", "M_head_1_jnt",
+    "L_arm_1_jnt", "L_arm_2_jnt", "L_arm_3_jnt",
+    "R_arm_1_jnt", "R_arm_2_jnt", "R_arm_3_jnt",
+    "L_leg_1_jnt", "L_leg_2_jnt", "L_leg_3_jnt", "L_foot_1_jnt",
+    "R_leg_1_jnt", "R_leg_2_jnt", "R_leg_3_jnt", "R_foot_1_jnt",
+}
+local BODY_SEGMENTS = {
+    { "mainRigBody", "M_spine_1_jnt" },
+    { "M_spine_1_jnt", "M_spine_2_jnt" },
+    { "M_spine_2_jnt", "M_spine_3_jnt" },
+    { "M_spine_3_jnt", "M_neck_jnt" },
+    { "M_neck_jnt", "M_head_1_jnt" },
+    { "M_spine_3_jnt", "L_arm_1_jnt" },
+    { "L_arm_1_jnt", "L_arm_2_jnt" },
+    { "L_arm_2_jnt", "L_arm_3_jnt" },
+    { "M_spine_3_jnt", "R_arm_1_jnt" },
+    { "R_arm_1_jnt", "R_arm_2_jnt" },
+    { "R_arm_2_jnt", "R_arm_3_jnt" },
+    { "mainRigBody", "L_leg_1_jnt" },
+    { "L_leg_1_jnt", "L_leg_2_jnt" },
+    { "L_leg_2_jnt", "L_leg_3_jnt" },
+    { "L_leg_3_jnt", "L_foot_1_jnt" },
+    { "mainRigBody", "R_leg_1_jnt" },
+    { "R_leg_1_jnt", "R_leg_2_jnt" },
+    { "R_leg_2_jnt", "R_leg_3_jnt" },
+    { "R_leg_3_jnt", "R_foot_1_jnt" },
+}
+-- Standard R15 / R6 parts, used only when a character has no usable RobRunBody.
 local R15_PARTS = {
     "Head", "UpperTorso", "LowerTorso",
     "LeftUpperArm", "LeftLowerArm", "LeftHand",
@@ -128,9 +185,49 @@ local R6_SEGMENTS = {
     { "Torso", "Left Leg" },
     { "Torso", "Right Leg" },
 }
-local SKELETON_LINE_COUNT = #R15_SEGMENTS
+local SKELETON_LINE_COUNT = #BODY_SEGMENTS
+
+-- Rig lookup is cached per character; the cache is weak so respawned
+-- characters are collected normally.
+local rigCache = setmetatable({}, { __mode = "k" })
 
 local function resolveRig(char)
+    local cached = rigCache[char]
+    if cached then
+        if cached.kind == "bones" then
+            if cached.anchor.Parent then
+                return cached
+            end
+        elseif char:FindFirstChild("RobRunBody") == nil and cached.anchor.Parent then
+            return cached
+        end
+        rigCache[char] = nil
+    end
+
+    local body = char:FindFirstChild("RobRunBody")
+    if body then
+        local parts = {}
+        local found = 0
+        for _, name in ipairs(BODY_BONES) do
+            local bone = body:FindFirstChild(name, true)
+            if bone and bone:IsA("Bone") then
+                parts[name] = bone
+                found += 1
+            end
+        end
+        if found >= 8 and parts.M_head_1_jnt and parts.M_spine_1_jnt and parts.M_spine_3_jnt then
+            local rig = {
+                kind = "bones",
+                parts = parts,
+                list = BODY_BONES,
+                segments = BODY_SEGMENTS,
+                anchor = parts.M_head_1_jnt,
+            }
+            rigCache[char] = rig
+            return rig
+        end
+    end
+
     local list, segments
     if char:FindFirstChild("UpperTorso") then
         list, segments = R15_PARTS, R15_SEGMENTS
@@ -149,69 +246,77 @@ local function resolveRig(char)
     if found < 2 then
         return nil
     end
-    return { parts = parts, bounds = list, segments = segments }
+    local rig = {
+        kind = "parts",
+        parts = parts,
+        list = list,
+        segments = segments,
+        anchor = parts.Head or parts.Torso,
+    }
+    rigCache[char] = rig
+    return rig
 end
 
--- World-space axis-aligned bounds of the character's rig parts. Each OBB is
--- expanded by its own projection onto the world axes (CFrame axes x half size).
-local function rigBounds(rig)
-    local minX, minY, minZ = math.huge, math.huge, math.huge
-    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
-    local any = false
-    for _, name in ipairs(rig.bounds) do
-        local part = rig.parts[name]
-        if part then
-            local cf = part.CFrame
-            local s = part.Size
-            local c = cf.Position
-            local hx = (math.abs(cf.XVector.X) * s.X + math.abs(cf.YVector.X) * s.Y + math.abs(cf.ZVector.X) * s.Z) * 0.5
-            local hy = (math.abs(cf.XVector.Y) * s.X + math.abs(cf.YVector.Y) * s.Y + math.abs(cf.ZVector.Y) * s.Z) * 0.5
-            local hz = (math.abs(cf.XVector.Z) * s.X + math.abs(cf.YVector.Z) * s.Y + math.abs(cf.ZVector.Z) * s.Z) * 0.5
-            any = true
-            if c.X - hx < minX then minX = c.X - hx end
-            if c.X + hx > maxX then maxX = c.X + hx end
-            if c.Y - hy < minY then minY = c.Y - hy end
-            if c.Y + hy > maxY then maxY = c.Y + hy end
-            if c.Z - hz < minZ then minZ = c.Z - hz end
-            if c.Z + hz > maxZ then maxZ = c.Z + hz end
-        end
-    end
-    if not any then
+local function rigPoint(rig, name)
+    local inst = rig.parts[name]
+    if not inst or not inst.Parent then
         return nil
     end
-    return minX, minY, minZ, maxX, maxY, maxZ
+    if rig.kind == "bones" then
+        return inst.TransformedWorldCFrame.Position
+    end
+    return inst.Position
 end
 
--- Screen-space bounds of the 8 projected AABB corners (front corners only).
-local function projectRigBounds(cam, rig)
-    local minX, minY, minZ, maxX, maxY, maxZ = rigBounds(rig)
-    if not minX then
+local function finite(v)
+    return v == v and v ~= math.huge and v ~= -math.huge
+end
+
+-- Projects every rig point and returns the screen-space box (bones padded by
+-- BOX_PAD_RADIUS at their own depth) plus the projected joint positions for
+-- the skeleton. Bones too far from the root and points on or behind the near
+-- plane are skipped, so a stretched pose or a point next to the camera cannot
+-- blow the box up.
+local function projectRig(cam, rig, rootPos)
+    local vp = cam.ViewportSize
+    local rootSp = cam:WorldToViewportPoint(rootPos)
+    if rootSp.Z <= BOUNDS_MIN_Z then
         return nil
     end
-    local left, top = math.huge, math.huge
-    local right, bottom = -math.huge, -math.huge
-    local any = false
-    for xi = 1, 2 do
-        local x = if xi == 1 then minX else maxX
-        for yi = 1, 2 do
-            local y = if yi == 1 then minY else maxY
-            for zi = 1, 2 do
-                local z = if zi == 1 then minZ else maxZ
-                local sp = cam:WorldToViewportPoint(Vector3.new(x, y, z))
-                if sp.Z > 0 then
-                    any = true
-                    if sp.X < left then left = sp.X end
-                    if sp.X > right then right = sp.X end
-                    if sp.Y < top then top = sp.Y end
-                    if sp.Y > bottom then bottom = sp.Y end
+    local fov = math.rad(math.clamp(cam.FieldOfView, 5, 120))
+    local focal = (vp.Y * 0.5) / math.tan(fov * 0.5)
+    local left, top, right, bottom = math.huge, math.huge, -math.huge, -math.huge
+    local screen = {}
+    local count = 0
+    for _, name in ipairs(rig.list) do
+        local wp = rigPoint(rig, name)
+        if wp then
+            local dx, dy, dz = wp.X - rootPos.X, wp.Y - rootPos.Y, wp.Z - rootPos.Z
+            if dy >= BOUNDS_MIN_DY and dy <= BOUNDS_MAX_DY
+                and dx * dx + dy * dy + dz * dz <= BOUNDS_MAX_OFFSET * BOUNDS_MAX_OFFSET
+            then
+                local sp = cam:WorldToViewportPoint(wp)
+                if sp.Z > BOUNDS_MIN_Z and finite(sp.X) and finite(sp.Y) then
+                    screen[name] = Vector2.new(sp.X, sp.Y)
+                    count += 1
+                    local pad = math.min(BOX_PAD_RADIUS * focal / sp.Z, vp.Y * 0.75)
+                    local l, r = sp.X - pad, sp.X + pad
+                    local t, b = sp.Y - pad, sp.Y + pad
+                    if l < left then left = l end
+                    if r > right then right = r end
+                    if t < top then top = t end
+                    if b > bottom then bottom = b end
                 end
             end
         end
     end
-    if not any then
+    if count < 2 then
         return nil
     end
-    return left, top, right, bottom
+    if (right - left) > vp.X * 1.5 or (bottom - top) > vp.Y * 1.5 then
+        return nil
+    end
+    return { left = left, top = top, right = right, bottom = bottom, screen = screen }
 end
 
 -- Relations (same rules as the game's crosshair colour logic)
@@ -272,7 +377,40 @@ local function targetColor(t)
 end
 
 -- Target collection ------------------------------------------------------------
-local function collectTargets(cam, localParty, localRole)
+-- Per-player smoothed velocity, based on HumanoidRootPart position. The track
+-- restarts on a different character, a stale gap or a jump too fast to be
+-- movement (teleport / respawn / vehicle swap).
+local velocityTrack = {} -- userId -> { char, pos, time, vx, vy, vz, speed }
+
+local function updateVelocity(userId, char, pos, now)
+    local rec = velocityTrack[userId]
+    if not rec or rec.char ~= char or now < rec.time or now - rec.time > VEL_STALE then
+        rec = { char = char, pos = pos, time = now, vx = 0, vy = 0, vz = 0, speed = 0 }
+        velocityTrack[userId] = rec
+        return 0, 0, 0, 0
+    end
+    local delta = now - rec.time
+    if delta >= 0.008 then
+        local vx = (pos.X - rec.pos.X) / delta
+        local vy = (pos.Y - rec.pos.Y) / delta
+        local vz = (pos.Z - rec.pos.Z) / delta
+        local instSpeed = math.sqrt(vx * vx + vy * vy + vz * vz)
+        if instSpeed > VEL_MAX_SPEED then
+            rec.vx, rec.vy, rec.vz, rec.speed = 0, 0, 0, 0
+        else
+            local alpha = 1 - math.exp(-delta / VEL_SMOOTH)
+            rec.vx += (vx - rec.vx) * alpha
+            rec.vy += (vy - rec.vy) * alpha
+            rec.vz += (vz - rec.vz) * alpha
+            rec.speed = math.sqrt(rec.vx * rec.vx + rec.vy * rec.vy + rec.vz * rec.vz)
+        end
+        rec.pos = pos
+        rec.time = now
+    end
+    return rec.vx, rec.vy, rec.vz, rec.speed
+end
+
+local function collectTargets(cam, localParty, localRole, now)
     local camPos = cam.CFrame.Position
     local maxDistance = math.max(state.espDistance, state.maxDist) + 20
     local list = {}
@@ -282,17 +420,54 @@ local function collectTargets(cam, localParty, localRole)
             local humanoid = char and char:FindFirstChildOfClass("Humanoid")
             local root = char and char:FindFirstChild("HumanoidRootPart")
             if char and humanoid and root and humanoid.Health > 0 then
-                local distance = (root.Position - camPos).Magnitude
+                local rootPos = root.Position
+                local distance = (rootPos - camPos).Magnitude
                 if distance <= maxDistance then
                     local rig = resolveRig(char)
                     if rig then
-                        local head = rig.parts.Head
-                        local torso = rig.parts.UpperTorso or rig.parts.Torso or root
-                        local headPos = head and head.Position or (torso.Position + Vector3.new(0, 1.5, 0))
-                        local torsoPos = torso.Position
+                        -- Aim points match the game's hit geometry: the head
+                        -- hit sphere on M_head_1_jnt, or the centre of the
+                        -- body capsule (M_spine_1_jnt .. spine_3/neck lerp).
+                        local headPos, torsoPos
+                        if rig.kind == "bones" then
+                            local hcf = rig.parts.M_head_1_jnt.TransformedWorldCFrame
+                            headPos = hcf.Position + hcf.XVector * 0.16
+                            local spine1 = rigPoint(rig, "M_spine_1_jnt")
+                            local spine3 = rigPoint(rig, "M_spine_3_jnt")
+                            local neck = rigPoint(rig, "M_neck_jnt")
+                            if spine1 and spine3 and neck then
+                                torsoPos = (spine1 + spine3:Lerp(neck, 0.25)) * 0.5
+                            else
+                                torsoPos = spine3 or spine1 or rootPos
+                            end
+                        else
+                            local head = rig.parts.Head
+                            local torso = rig.parts.UpperTorso or rig.parts.Torso or root
+                            headPos = head and head.Position or (torso.Position + Vector3.new(0, 1.5, 0))
+                            torsoPos = torso.Position
+                        end
                         local aimWorld = state.preferHead and headPos or torsoPos
-                        local sp, onScreen = cam:WorldToViewportPoint(aimWorld)
                         local surrendered = player:GetAttribute("RobRunSurrender") == true
+                        local vx, vy, vz, speed = updateVelocity(player.UserId, char, rootPos, now)
+
+                        -- Velocity lead. The proportional pull trails a moving
+                        -- target by about (smoothness - 1) / 60 seconds; aiming
+                        -- at the point the target will occupy after that lag
+                        -- (plus the extra lead) cancels it, so the camera
+                        -- settles on the target's current hit point instead of
+                        -- behind it. The shift is capped in studs.
+                        local aimPoint = aimWorld
+                        local leadTime = 0
+                        if state.prediction and speed >= AIM_PREDICT_MIN_SPEED then
+                            leadTime = math.clamp((state.smoothness - 1) / 60, 0, 0.25)
+                                + math.max(state.predictionLead, 0)
+                            local shift = math.min(speed * leadTime, AIM_PREDICT_MAX_SHIFT)
+                            local scale = shift / speed
+                            aimPoint = aimPoint + Vector3.new(vx * scale, vy * scale, vz * scale)
+                            leadTime = scale
+                        end
+
+                        local sp, onScreen = cam:WorldToViewportPoint(aimPoint)
                         list[#list + 1] = {
                             userId = player.UserId,
                             player = player,
@@ -308,13 +483,24 @@ local function collectTargets(cam, localParty, localRole)
                             surrendered = surrendered,
                             hostile = isHostileTo(player, localRole),
                             aimWorld = aimWorld,
+                            aimPoint = aimPoint,
                             aimScreen = Vector2.new(sp.X, sp.Y),
-                            aimOnScreen = onScreen and sp.Z > 0,
-                            rootPosition = root.Position,
+                            aimOnScreen = onScreen and sp.Z > BOUNDS_MIN_Z,
+                            rootPosition = rootPos,
+                            velX = vx,
+                            velY = vy,
+                            velZ = vz,
+                            speed = speed,
+                            lead = leadTime,
                         }
                     end
                 end
             end
+        end
+    end
+    for id, rec in pairs(velocityTrack) do
+        if now - rec.time > 1.5 then
+            velocityTrack[id] = nil
         end
     end
     return list
@@ -399,6 +585,7 @@ local function hidePool(entry)
     entry.distText.Visible = false
     entry.healthBg.Visible = false
     entry.healthBar.Visible = false
+    entry.rect = nil
 end
 
 local function clearAllEsp()
@@ -419,16 +606,13 @@ local function drawTarget(cam, target, now)
     end
     entry.lastSeen = now
 
-    local left, top, right, bottom = projectRigBounds(cam, target.rig)
-    if not left then
+    local snap = projectRig(cam, target.rig, target.rootPosition)
+    if not snap then
         hidePool(entry)
         return
     end
-    local vp = cam.ViewportSize
-    if (right - left) > vp.X * 3 or (bottom - top) > vp.Y * 3 then
-        hidePool(entry)
-        return
-    end
+    local left, top, right, bottom = snap.left, snap.top, snap.right, snap.bottom
+    entry.rect = { left = left, top = top, right = right, bottom = bottom }
 
     local color = targetColor(target)
 
@@ -465,20 +649,16 @@ local function drawTarget(cam, target, now)
         local seg = segments[i]
         local shown = false
         if state.showSkeleton and seg then
-            local pa = target.rig.parts[seg[1]]
-            local pb = target.rig.parts[seg[2]]
+            local pa = snap.screen[seg[1]]
+            local pb = snap.screen[seg[2]]
             if pa and pb then
-                local sa = cam:WorldToViewportPoint(pa.Position)
-                local sb = cam:WorldToViewportPoint(pb.Position)
-                if sa.Z > 0 and sb.Z > 0 then
-                    line.From = Vector2.new(sa.X, sa.Y)
-                    line.To = Vector2.new(sb.X, sb.Y)
-                    line.Color = COLOR_SKELETON
-                    line.Thickness = 1.6
-                    line.Transparency = 0.9
-                    line.Visible = true
-                    shown = true
-                end
+                line.From = pa
+                line.To = pb
+                line.Color = COLOR_SKELETON
+                line.Thickness = 1.6
+                line.Transparency = 0.9
+                line.Visible = true
+                shown = true
             end
         end
         if not shown then
@@ -832,6 +1012,10 @@ local function updateAim(cam, targets, localChar, dt, now)
         aimLockId = nil
         aimAccumX, aimAccumY = 0, 0
         state.aimTarget = nil
+        state.lastTargetSpeed = 0
+        state.lastLead = 0
+        state.lastTrueErrYaw = 0
+        state.lastTrueErrPitch = 0
         return
     end
     if calibration.active then
@@ -883,12 +1067,20 @@ local function updateAim(cam, targets, localChar, dt, now)
     end
     state.aimTarget = if target then target.name else nil
     if not target then
+        state.lastTargetSpeed = 0
+        state.lastLead = 0
+        state.lastTrueErrYaw = 0
+        state.lastTrueErrPitch = 0
         return
     end
 
-    -- Angular error between the camera look vector and the aim point.
+    -- Angular error between the camera look vector and the lead-adjusted aim
+    -- point (what the pull drives to zero), plus true error to the target's
+    -- current hit point for diagnostics.
+    state.lastTargetSpeed = target.speed or 0
+    state.lastLead = target.lead or 0
     local camCF = cam.CFrame
-    local toTarget = target.aimWorld - camCF.Position
+    local toTarget = target.aimPoint - camCF.Position
     if toTarget.Magnitude < 1 then
         return
     end
@@ -901,6 +1093,18 @@ local function updateAim(cam, targets, localChar, dt, now)
     end
     local yawErr = math.deg(math.atan2(x, z))
     local pitchErr = math.deg(math.atan2(y, z))
+    local trueVec = target.aimWorld - camCF.Position
+    local trueUnit = trueVec.Unit
+    local trueX = trueUnit:Dot(camCF.RightVector)
+    local trueY = trueUnit:Dot(camCF.UpVector)
+    local trueZ = trueUnit:Dot(camCF.LookVector)
+    if trueZ > 0.05 then
+        state.lastTrueErrYaw = math.deg(math.atan2(trueX, trueZ))
+        state.lastTrueErrPitch = math.deg(math.atan2(trueY, trueZ))
+    else
+        state.lastTrueErrYaw = 0
+        state.lastTrueErrPitch = 0
+    end
     state.lastAimErrYaw = yawErr
     state.lastAimErrPitch = pitchErr
     if math.abs(yawErr) < AIM_DEADZONE_DEG then
@@ -967,11 +1171,15 @@ local function onRender(dt)
         end
         aimLockId = nil
         state.aimTarget = nil
+        state.lastTargetSpeed = 0
+        state.lastLead = 0
+        state.lastTrueErrYaw = 0
+        state.lastTrueErrPitch = 0
         updateFovCircle(cam)
         return
     end
 
-    local targets = collectTargets(cam, LocalPlayer:GetAttribute("RobRunParty"), LocalPlayer:GetAttribute("RobRunRole"))
+    local targets = collectTargets(cam, LocalPlayer:GetAttribute("RobRunParty"), LocalPlayer:GetAttribute("RobRunRole"), now)
 
     -- ESP
     local seen = {}
@@ -1063,12 +1271,25 @@ local api = {
             samples = s.samples or 0
         end
         return string.format(
-            "running=%s aim=%s esp=%s target=%s err=%.2f/%.2f yawSlope=%s pitchSlope=%s src=%s n=%d cal=%s fails=%d errCal=%s",
+            "running=%s aim=%s esp=%s target=%s err=%.2f/%.2f true=%.2f/%.2f speed=%.1f lead=%.3f yawSlope=%s pitchSlope=%s src=%s n=%d cal=%s fails=%d errCal=%s",
             tostring(state.running), tostring(state.aimEnabled), tostring(state.espEnabled),
             tostring(state.aimTarget), state.lastAimErrYaw, state.lastAimErrPitch,
+            state.lastTrueErrYaw, state.lastTrueErrPitch, state.lastTargetSpeed, state.lastLead,
             yawSlope, pitchSlope, source, samples,
             tostring(calibration.active), calibration.fails, tostring(calibration.error)
         )
+    end,
+    Boxes = function()
+        local out = {}
+        for id, entry in pairs(espPools) do
+            if entry.rect then
+                out[#out + 1] = string.format("%d:(%.0f,%.0f %.0fx%.0f)", id,
+                    entry.rect.left, entry.rect.top,
+                    entry.rect.right - entry.rect.left, entry.rect.bottom - entry.rect.top)
+            end
+        end
+        table.sort(out)
+        return table.concat(out, " ")
     end,
 }
 genv.SR_ESP = api
@@ -1289,7 +1510,7 @@ local okUI, uiError = pcall(function()
     -- Aimbot tab ----------------------------------------------------------------
     AimTab:Paragraph({
         Title = "Legit soft aim",
-        Desc = "Pulls the real mouse toward the target with mousemoverel. Hold the aim key (right mouse, which is also the game's ADS). Each mode (hip / ADS) calibrates itself once with two tiny mouse nudges; wait a moment on first use. Run Recalibrate after changing Roblox mouse sensitivity or camera settings.",
+        Desc = "Pulls the real mouse toward the target with mousemoverel. Hold the aim key (right mouse, which is also the game's ADS). Movement prediction leads fast targets by their tracked velocity. Each mode (hip / ADS) calibrates itself once with two tiny mouse nudges; wait a moment on first use. Run Recalibrate after changing Roblox mouse sensitivity or camera settings.",
     })
 
     AimTab:Toggle({
@@ -1356,10 +1577,29 @@ local okUI, uiError = pcall(function()
 
     AimTab:Toggle({
         Title = "Prefer head",
-        Desc = "Aim at the head instead of the upper torso",
+        Desc = "Aim at the head hit sphere instead of the body capsule centre",
         Value = state.preferHead,
         Callback = function(v)
             state.preferHead = v
+        end,
+    })
+
+    AimTab:Toggle({
+        Title = "Movement prediction",
+        Desc = "Tracks target velocity and leads the aim point, so fast players and cars don't outrun the soft-aim pull",
+        Value = state.prediction,
+        Callback = function(v)
+            state.prediction = v
+        end,
+    })
+
+    AimTab:Slider({
+        Title = "Prediction lead",
+        Desc = "Extra seconds of lead on top of the automatic pull-lag compensation. 0.02 covers about one frame of input latency; raise it if very fast targets are still trailed, lower it to 0 if shots land ahead",
+        Value = { Min = 0, Max = 0.3, Default = state.predictionLead },
+        Step = 0.01,
+        Callback = function(v)
+            state.predictionLead = v
         end,
     })
 
@@ -1419,7 +1659,7 @@ local okUI, uiError = pcall(function()
     -- ESP tab --------------------------------------------------------------------
     EspTab:Paragraph({
         Title = "ESP colours",
-        Desc = "Red = hostile role, green = teammate / party, lavender = neutral. The health bar sits on the left edge of the box. Boxes are built from the R15 rig parts, not the inflating RobRunBody mesh model.",
+        Desc = "Red = hostile role, green = teammate / party, lavender = neutral. The health bar sits on the left edge of the box. Boxes and skeleton follow the game's RobRunBody bone rig (the joints its own hit detection uses), so stretched R15 parts cannot blow them up.",
     })
 
     EspTab:Toggle({
