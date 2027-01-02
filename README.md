@@ -29,7 +29,7 @@ nothing.
 
 - `Loader.luau` - dispatcher (the loadstring above).
 - `RealisticBasketball.luau` - current larp.cc engine + menu for Realistic Basketball (same file as `RealisticBasketball_AutoGreen/LarpUI.luau` in the project).
-- `StealAndRun.luau` - current larp.cc soft aim + ESP for Steal And Run.
+- `StealAndRun.luau` - current larp.cc soft aim + ESP + loot/objective ESP for Steal And Run, plus an Extras tab (infinite range, wallbang, car speed modifier, RightShift menu toggle; all off by default).
 
 ## Updating
 

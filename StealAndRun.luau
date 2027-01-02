@@ -1,6 +1,6 @@
 --!nocheck
--- larp.cc - Steal And Run (RobRun) legit soft aim + ESP.
--- Place 111313198658501, observed placeVersion 1637 (probed live 2027-01-01).
+-- larp.cc - Steal And Run (RobRun) legit soft aim + ESP + loot/objective ESP.
+-- Place 111313198658501, observed placeVersions 1637-1777 (probed live 2027-01-01/02).
 --
 -- Runtime facts this script is built on (all observed on that build):
 --   * Characters carry a "RobRunBody" model with an animated bone rig that
@@ -38,11 +38,50 @@
 --     both live with two small mousemoverel nudges per input mode and caches
 --     the result. Numbers depend on the user's Roblox mouse sensitivity and
 --     the game's ADS multiplier, so a constant would go stale.
+--   * Loot / objective markers (live recon on placeVersion 1661, Looty Bay /
+--     City zone). Interactables are tagged "RobRunUse" in CollectionService,
+--     but the useful data is in attributes on invisible prompt parts:
+--     UseAction / UseObject / UseNeedRole / UsePlayerAttr / UseLocked /
+--     UseRarity / UseHold. Several prompts can share one position (Safe +
+--     Mini Drill, Alarm + repair, Display + exhibit item, door Key + Open),
+--     so markers are grouped per position. Real folders observed:
+--       RobRunLootBags        Bag models with Owner; some models stream in empty
+--       RobRunLootPrompts     Bag Search/Confiscate + salary / confiscated goods
+--       RobRunCargo           Cargo_* MeshParts with CargoTake / CargoSeize
+--                             prompts ~1.3 studs away, plus Smuggler's Van prompts
+--       RobRunWorldLoot       Containers (safes, cashboxes, cabinets, alarms,
+--                             terminals, displays) and Doors (locked ones have
+--                             Break / Unlock / Lockpick Quietly prompts)
+--       RobRunPlay.<Zone>     Loot / Showcase prompt parts; direct zone parts
+--                             Secured Computer / ATM / Cash Pile; Npc_Fence_* Use parts
+--       RobRunRefill          Armory / Refill Ammo
+--       RobRunFenceCash       fence cash piles
+--     No "Keypad" or "Extraction" objects exist on this build; the closest
+--     equivalents are locked doors and the Fence / Smuggler's Van / salary /
+--     Confiscated Goods drop-off markers. The scan only reads the folders
+--     above, every 0.7 s: never workspace:GetDescendants() (60k+ instances).
 --   * The game's client side RobRunAntiCheat folder is only a toggle table
 --     (Bypass RemoteFunction, SetEnabled/Whitelist RemoteEvents); real checks
 --     are server side. Nothing here touches those remotes. The aim is a slow
 --     mouse pull that only runs while the user holds the aim key / ADS, with
 --     no snap, no silent aim, no shot redirection and no remote calls.
+--   * Optional extras (Extras tab, all off by default; v1777 module layout):
+--       Infinite range / Wallbang (toggles) - hook RobRunBushes.cast (extend
+--         the cast direction to 4000 studs / return nil so world geometry is
+--         skipped) and RobRunBodyShots.cast (extend the max hit distance).
+--       Car speed modifier (toggle + slider) - RobRunCarPhysics.step wrapper
+--         scales a per-car clone of st.spec (maxFwd, maxBack, drive) without
+--         mutating the shared RobRunCarSpec.Cars / with() tables.
+--       Menu show/hide - RightShift toggles the window (Window:SetToggleKey).
+--     Hooks are NOT installed at load: syncRuntimeHooks() patches only while
+--     at least one extra toggle is on and restores the module tables when all
+--     extras are off or Stop() is called. Server-side validation of range,
+--     wallbang and car speed is not known from client scripts; these hooks
+--     only change what the client sends.
+--     Silent aim (SightView.shot camera spoof + spread override) was tried on
+--     2027-01-02 and removed: the game kicked the test account on the first
+--     shot fired with it on (error 267 "Kicked by our anticheat"; an earlier
+--     build that patched at load got a 24h ban).
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -78,6 +117,13 @@ local CAL_ADS_NUDGE = 18       -- px for the calibration nudge while ADS
 local CAL_SETTLE = 0.10        -- seconds the camera must hold still
 local CAL_TIMEOUT = 1.4        -- give up waiting for the camera to settle
 local ESP_FADE = 0.75          -- seconds a lost target's drawings stay hidden
+local LOOT_SCAN_INTERVAL = 0.7 -- seconds between world marker rescans
+local LOOT_FADE = 0.75         -- seconds an unseen marker's drawings stay hidden
+local LOOT_MAX_DRAWN = 120     -- nearest on-screen markers drawn per frame (frame-cost cap)
+local LOOT_MIN_Z = 0.35        -- view-space depth below which a marker is not projected
+local LOOT_MAX_ACTIONS = 4     -- action names appended to one marker label
+local INFINITE_RANGE_STUDS = 4000 -- studs; shot distance while infinite range is on
+local CAR_SPEED_MAX_MULT = 5.0 -- highest car speed multiplier the slider allows
 
 local state = {
     running = true,
@@ -110,6 +156,23 @@ local state = {
     showHealth = true,
     showTeammates = false,
     showSurrendered = true,
+    -- loot / objective esp
+    lootEnabled = true,
+    lootDistance = 160,
+    lootShowBags = true,
+    lootShowCargo = true,
+    lootShowContainers = true,
+    lootShowStreet = true,
+    lootShowShowcases = true,
+    lootShowObjectives = true,
+    lootShowDoors = false,
+    lootShowActions = true,
+    lootShowDistance = true,
+    -- combat / vehicle extras
+    infiniteRange = false,
+    wallbang = false,
+    carSpeedEnabled = false,
+    carSpeedMultiplier = 1.5,
     -- status
     lastAimErrYaw = 0,
     lastAimErrPitch = 0,
@@ -128,6 +191,12 @@ local COLOR_SKELETON = Color3.fromRGB(190, 170, 255)
 local COLOR_DISTANCE = Color3.fromRGB(200, 190, 220)
 local COLOR_HEALTH = Color3.fromRGB(88, 214, 132)
 local COLOR_FOV = Color3.fromRGB(168, 85, 247)
+local COLOR_LOOT_BAG = Color3.fromRGB(255, 202, 87)
+local COLOR_LOOT_CARGO = Color3.fromRGB(255, 138, 76)
+local COLOR_LOOT_CONTAINER = Color3.fromRGB(96, 200, 255)
+local COLOR_LOOT_SHOP = Color3.fromRGB(255, 128, 196)
+local COLOR_LOOT_OBJECTIVE = Color3.fromRGB(190, 150, 255)
+local COLOR_LOOT_DOOR = Color3.fromRGB(160, 176, 220)
 
 -- Rig data --------------------------------------------------------------------
 -- RobRunBody bone rig (what the game's own hit test uses).
@@ -202,10 +271,10 @@ local function resolveRig(char)
     local cached = rigCache[char]
     if cached then
         if cached.kind == "bones" then
-            if cached.anchor.Parent then
+            if cached.anchor and cached.anchor.Parent then
                 return cached
             end
-        elseif char:FindFirstChild("RobRunBody") == nil and cached.anchor.Parent then
+        elseif char:FindFirstChild("RobRunBody") == nil and cached.anchor and cached.anchor.Parent then
             return cached
         end
         rigCache[char] = nil
@@ -250,7 +319,11 @@ local function resolveRig(char)
             found += 1
         end
     end
-    if found < 2 then
+    -- Streaming can leave a character with only a couple of limb parts and
+    -- no Head/Torso; that is not a usable rig, and caching it would leave the
+    -- anchor nil.
+    local anchor = parts.Head or parts.Torso
+    if found < 2 or not anchor then
         return nil
     end
     local rig = {
@@ -258,7 +331,7 @@ local function resolveRig(char)
         parts = parts,
         list = list,
         segments = segments,
-        anchor = parts.Head or parts.Torso,
+        anchor = anchor,
     }
     rigCache[char] = rig
     return rig
@@ -719,6 +792,691 @@ local function drawTarget(cam, target, now)
 end
 
 
+-- Loot / objective ESP ----------------------------------------------------------
+-- Markers are derived from the game's Use* prompt attributes and live folder
+-- contents; no object names or positions are hardcoded as game data. Scans are
+-- throttled and limited to the folders listed at the top of the file.
+local lootMarkers = {}
+local lootScan = {
+    nextScan = 0,
+    lastScan = 0,
+    lastScanMs = 0,
+    lastCount = 0,
+    scans = 0,
+    role = nil,
+    error = nil,
+}
+local lootPools = {} -- marker key -> { dot, text, lastSeen }
+
+local LOOT_CATEGORY = {
+    bags = { stateKey = "lootShowBags", color = COLOR_LOOT_BAG },
+    cargo = { stateKey = "lootShowCargo", color = COLOR_LOOT_CARGO },
+    containers = { stateKey = "lootShowContainers", color = COLOR_LOOT_CONTAINER },
+    street = { stateKey = "lootShowStreet", color = COLOR_LOOT_SHOP },
+    showcases = { stateKey = "lootShowShowcases", color = COLOR_LOOT_SHOP },
+    objectives = { stateKey = "lootShowObjectives", color = COLOR_LOOT_OBJECTIVE },
+    doors = { stateKey = "lootShowDoors", color = COLOR_LOOT_DOOR },
+}
+
+-- Tool prompts that live at the same position as the container they operate on
+-- (Mini Drill on a Safe, Glass Cutter on a Display, Jammer on a Security System).
+local ACCESSORY_OBJECTS = {
+    ["Mini Drill"] = true,
+    ["Glass Cutter"] = true,
+    ["Jammer"] = true,
+}
+
+local DIRECT_OBJECTIVES = {
+    ["Secured Computer"] = true,
+    ["ATM"] = true,
+    ["Cash Pile"] = true,
+}
+
+local ACTION_RANK = {
+    ["Get Salary"] = 1,
+    ["Take Cash"] = 2,
+    ["Take"] = 3,
+    ["Search"] = 4,
+    ["Put"] = 5,
+    ["Talk"] = 6,
+    ["Open"] = 7,
+    ["Refill Ammo"] = 8,
+    ["Take Cargo"] = 9,
+    ["Confiscate Cargo"] = 10,
+    ["Unlock"] = 11,
+    ["Hack"] = 12,
+    ["Withdraw Cash"] = 13,
+    ["Lockpick Quietly"] = 14,
+    ["Break"] = 15,
+    ["Confiscate"] = 16,
+    ["Place Mini Drill"] = 17,
+    ["Place Cargo"] = 18,
+    ["Breach Console"] = 19,
+    ["Repair"] = 20,
+    ["Disable"] = 21,
+    ["Enable"] = 22,
+    ["Steal"] = 23,
+    ["Close"] = 30,
+}
+
+local function trimText(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local text = raw:match("^%s*(.-)%s*$")
+    if text == "" then
+        return nil
+    end
+    return text
+end
+
+local function validToken(text)
+    return text ~= nil and text ~= "" and text ~= "-" and text ~= "Empty"
+end
+
+local function cleanActionName(raw)
+    local text = trimText(raw)
+    if not text then
+        return nil
+    end
+    local stripped = text:gsub("%s*%(%d+%)%s*$", "")
+    local cleaned = trimText(stripped)
+    return cleaned or text
+end
+
+-- Which role a prompt belongs to. UseNeedRole is explicit; RobRunCop is the
+-- cop-only player attribute seen on Confiscate/Enable/Repair prompts, and
+-- RobRunCanTakeLoot is the loot-carrying side of Search prompts. Unknown
+-- attributes stay unrestricted so the marker still shows for everyone.
+local function promptRole(needRole, playerAttr)
+    local need = trimText(needRole)
+    if need == "Cop" or need == "Robber" then
+        return need
+    end
+    local attr = trimText(playerAttr)
+    if attr == "RobRunCop" then
+        return "Cop"
+    end
+    if attr == "RobRunCanTakeLoot" then
+        return "Robber"
+    end
+    return nil
+end
+
+local function promptInfo(inst)
+    if not inst:IsA("BasePart") then
+        return nil
+    end
+    local action = trimText(inst:GetAttribute("UseAction"))
+    local object = trimText(inst:GetAttribute("UseObject"))
+    if not action and not object then
+        return nil
+    end
+    return {
+        inst = inst,
+        pos = inst.Position,
+        action = action,
+        actionDisplay = cleanActionName(action),
+        object = object,
+        role = promptRole(inst:GetAttribute("UseNeedRole"), inst:GetAttribute("UsePlayerAttr")),
+        locked = inst:GetAttribute("UseLocked") == true,
+        rarity = trimText(inst:GetAttribute("UseRarity")),
+    }
+end
+
+local function actionAllowed(info, localRole)
+    if not info.actionDisplay then
+        return false
+    end
+    if info.role ~= nil and localRole ~= nil and info.role ~= localRole then
+        return false
+    end
+    return true
+end
+
+local function addAction(list, seen, info, localRole)
+    if not actionAllowed(info, localRole) then
+        return
+    end
+    local name = info.actionDisplay
+    if seen[name] then
+        return
+    end
+    seen[name] = true
+    list[#list + 1] = name
+end
+
+local function finishActions(list)
+    table.sort(list, function(a, b)
+        local ra = ACTION_RANK[a] or 50
+        local rb = ACTION_RANK[b] or 50
+        if ra ~= rb then
+            return ra < rb
+        end
+        return a < b
+    end)
+    while #list > LOOT_MAX_ACTIONS do
+        list[#list] = nil
+    end
+    return list
+end
+
+local function posKey(prefix, pos)
+    return string.format("%s:%.2f:%.2f:%.2f", prefix, pos.X, pos.Y, pos.Z)
+end
+
+local function findCluster(clusters, pos, maxDist)
+    local best, bestDist = nil, maxDist
+    for _, cl in ipairs(clusters) do
+        local d = (cl.pos - pos).Magnitude
+        if d <= bestDist then
+            best, bestDist = cl, d
+        end
+    end
+    return best
+end
+
+local function firstBasePart(root)
+    if root:IsA("BasePart") then
+        return root
+    end
+    if root:IsA("Model") then
+        return root:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function addMarker(out, key, category, position, name, status, actions)
+    local cfg = LOOT_CATEGORY[category]
+    if not cfg or not name or name == "" then
+        return
+    end
+    out[#out + 1] = {
+        key = key,
+        category = category,
+        color = cfg.color,
+        position = position,
+        name = name,
+        status = status,
+        actions = actions or {},
+    }
+end
+
+local function collectBagMarkers(out, localRole)
+    local entries = {}
+    local bagsFolder = workspace:FindFirstChild("RobRunLootBags")
+    if bagsFolder then
+        for _, model in ipairs(bagsFolder:GetChildren()) do
+            local part = firstBasePart(model)
+            if part then
+                entries[#entries + 1] = {
+                    pos = part.Position,
+                    owner = trimText(model:GetAttribute("Owner")),
+                    actions = {},
+                    seen = {},
+                }
+            end
+        end
+    end
+    local promptsFolder = workspace:FindFirstChild("RobRunLootPrompts")
+    if promptsFolder then
+        for _, inst in ipairs(promptsFolder:GetChildren()) do
+            local info = promptInfo(inst)
+            if info and info.object == "Bag" then
+                local entry = findCluster(entries, info.pos, 2.5)
+                if not entry then
+                    entry = { pos = info.pos, owner = nil, actions = {}, seen = {} }
+                    entries[#entries + 1] = entry
+                end
+                addAction(entry.actions, entry.seen, info, localRole)
+            end
+        end
+    end
+    for _, entry in ipairs(entries) do
+        addMarker(out, posKey("bag", entry.pos), "bags", entry.pos, "Loot Bag",
+            entry.owner, finishActions(entry.actions))
+    end
+end
+
+local function collectCargoMarkers(out, localRole)
+    local folder = workspace:FindFirstChild("RobRunCargo")
+    if not folder then
+        return
+    end
+    local clusters = {}
+    local children = folder:GetChildren()
+    -- Physical Cargo_* MeshParts first, so markers stay anchored to the item
+    -- itself; CargoTake / CargoSeize prompt parts are ~1.3 studs away.
+    for _, c in ipairs(children) do
+        if c:IsA("BasePart") and c.Name:match("^Cargo_%d+$") then
+            clusters[#clusters + 1] = {
+                pos = c.Position,
+                itemName = nil,
+                rarity = nil,
+                actions = {},
+                seen = {},
+            }
+        end
+    end
+    for _, c in ipairs(children) do
+        if c:IsA("BasePart") then
+            local info = promptInfo(c)
+            if info and info.object ~= "Smuggler's Van"
+                and (info.action == "Take Cargo" or info.action == "Confiscate Cargo")
+            then
+                local cl = findCluster(clusters, info.pos, 2.0)
+                if not cl then
+                    cl = { pos = info.pos, itemName = nil, rarity = nil, actions = {}, seen = {} }
+                    clusters[#clusters + 1] = cl
+                end
+                if info.action == "Take Cargo" then
+                    if validToken(info.object) then
+                        cl.itemName = info.object
+                    end
+                    if info.rarity then
+                        cl.rarity = info.rarity
+                    end
+                end
+                addAction(cl.actions, cl.seen, info, localRole)
+            end
+        end
+    end
+    for _, cl in ipairs(clusters) do
+        addMarker(out, posKey("cargo", cl.pos), "cargo", cl.pos,
+            cl.itemName or "Cargo", cl.rarity, finishActions(cl.actions))
+    end
+end
+
+local function collectContainerMarkers(out, localRole)
+    local wl = workspace:FindFirstChild("RobRunWorldLoot")
+    local folder = wl and wl:FindFirstChild("Containers")
+    if not folder then
+        return
+    end
+    -- Same-position prompts (Safe + Mini Drill, Alarm + repair, Display +
+    -- exhibit item) share one physical container; cluster by position (all
+    -- observed groups have zero spread and sit > 1 stud apart).
+    local clusters = {}
+    for _, c in ipairs(folder:GetChildren()) do
+        local info = promptInfo(c)
+        if info and validToken(info.action) and info.actionDisplay then
+            local cl = findCluster(clusters, info.pos, 0.75)
+            if not cl then
+                cl = { pos = info.pos, infos = {} }
+                clusters[#clusters + 1] = cl
+            end
+            cl.infos[#cl.infos + 1] = {
+                info = info,
+                object = if validToken(info.object) then info.object else "Container",
+            }
+        end
+    end
+    for _, cl in ipairs(clusters) do
+        local primarySeen, primary = {}, {}
+        local accessorySeen, accessory = {}, {}
+        for _, entry in ipairs(cl.infos) do
+            local obj = entry.object
+            local seen, list = primarySeen, primary
+            if ACCESSORY_OBJECTS[obj] then
+                seen, list = accessorySeen, accessory
+            end
+            if not seen[obj] then
+                seen[obj] = true
+                list[#list + 1] = obj
+            end
+        end
+        local objects = if #primary > 0 then primary else accessory
+        table.sort(objects)
+        local primarySet = {}
+        for _, obj in ipairs(objects) do
+            primarySet[obj] = true
+        end
+        local actions, actionSeen = {}, {}
+        for _, entry in ipairs(cl.infos) do
+            if primarySet[entry.object] then
+                addAction(actions, actionSeen, entry.info, localRole)
+            end
+        end
+        addMarker(out, posKey("wl", cl.pos), "containers", cl.pos,
+            table.concat(objects, " / "), nil, finishActions(actions))
+    end
+end
+
+local function collectZoneMarkers(out, localRole)
+    local play = workspace:FindFirstChild("RobRunPlay")
+    if not play then
+        return
+    end
+    for _, zone in ipairs(play:GetChildren()) do
+        local loot = zone:FindFirstChild("Loot")
+        if loot then
+            for _, c in ipairs(loot:GetChildren()) do
+                if c:IsA("BasePart") then
+                    local a = c:GetAttributes()
+                    local action = trimText(a.UseAction)
+                    local object = trimText(a.UseObject)
+                    if action and action ~= "Empty" and action ~= "-" and object ~= "Trash" then
+                        local name = if validToken(object) then object else "Loot"
+                        addMarker(out, c, "street", c.Position, name,
+                            if a.UseLocked == true then "Locked" else nil, {})
+                    end
+                end
+            end
+        end
+        local showcase = zone:FindFirstChild("Showcase")
+        if showcase then
+            for _, c in ipairs(showcase:GetChildren()) do
+                if c:IsA("BasePart") then
+                    local a = c:GetAttributes()
+                    local action = trimText(a.UseAction)
+                    local object = trimText(a.UseObject)
+                    if action == "Steal" and validToken(object) then
+                        addMarker(out, c, "showcases", c.Position, object,
+                            if a.UseLocked == true then "Locked" else nil, {})
+                    end
+                end
+            end
+        end
+        for _, c in ipairs(zone:GetChildren()) do
+            if c:IsA("BasePart") then
+                local info = promptInfo(c)
+                if info and info.object and DIRECT_OBJECTIVES[info.object] and validToken(info.action) then
+                    local actions, seen = {}, {}
+                    addAction(actions, seen, info, localRole)
+                    addMarker(out, c, "objectives", c.Position, info.object, nil, finishActions(actions))
+                end
+            elseif c.Name:sub(1, 4) == "Npc_" or c.Name:find("Fence", 1, true) then
+                for _, d in ipairs(c:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        local info = promptInfo(d)
+                        if info and info.object == "Fence" and validToken(info.action) then
+                            local actions, seen = {}, {}
+                            addAction(actions, seen, info, localRole)
+                            addMarker(out, d, "objectives", d.Position, "Fence", nil, finishActions(actions))
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function collectDoorMarkers(out, localRole)
+    local wl = workspace:FindFirstChild("RobRunWorldLoot")
+    local folder = wl and wl:FindFirstChild("Doors")
+    if not folder then
+        return
+    end
+    local clusters = {}
+    for _, c in ipairs(folder:GetChildren()) do
+        local info = promptInfo(c)
+        if info and validToken(info.action)
+            and info.action ~= "Open" and info.action ~= "Close"
+        then
+            local cl = findCluster(clusters, info.pos, 0.75)
+            if not cl then
+                cl = { pos = info.pos, infos = {} }
+                clusters[#clusters + 1] = cl
+            end
+            cl.infos[#cl.infos + 1] = info
+        end
+    end
+    for _, cl in ipairs(clusters) do
+        local actions, seen = {}, {}
+        for _, info in ipairs(cl.infos) do
+            addAction(actions, seen, info, localRole)
+        end
+        addMarker(out, posKey("door", cl.pos), "doors", cl.pos,
+            "Locked Door", nil, finishActions(actions))
+    end
+end
+
+local function collectObjectiveMarkers(out, localRole)
+    local refill = workspace:FindFirstChild("RobRunRefill")
+    if refill then
+        for _, c in ipairs(refill:GetChildren()) do
+            local info = promptInfo(c)
+            if info and validToken(info.object) and validToken(info.action) then
+                local actions, seen = {}, {}
+                addAction(actions, seen, info, localRole)
+                addMarker(out, info.inst, "objectives", info.pos, info.object, nil, finishActions(actions))
+            end
+        end
+    end
+
+    -- Confiscated Goods (Get Salary / Put) share a desk; bags are handled above.
+    local lootPrompts = workspace:FindFirstChild("RobRunLootPrompts")
+    if lootPrompts then
+        local clusters = {}
+        for _, c in ipairs(lootPrompts:GetChildren()) do
+            local info = promptInfo(c)
+            if info and info.object and info.object ~= "Bag"
+                and validToken(info.action) and validToken(info.object)
+            then
+                local cl = findCluster(clusters, info.pos, 0.75)
+                if not cl then
+                    cl = { pos = info.pos, object = info.object, actions = {}, seen = {} }
+                    clusters[#clusters + 1] = cl
+                end
+                addAction(cl.actions, cl.seen, info, localRole)
+            end
+        end
+        for _, cl in ipairs(clusters) do
+            addMarker(out, posKey("lootprompt", cl.pos), "objectives", cl.pos,
+                cl.object, nil, finishActions(cl.actions))
+        end
+    end
+
+    local fenceCash = workspace:FindFirstChild("RobRunFenceCash")
+    if fenceCash then
+        for _, c in ipairs(fenceCash:GetChildren()) do
+            local part = firstBasePart(c)
+            if part then
+                addMarker(out, c, "objectives", part.Position, "Fence Cash Pile", nil, {})
+            end
+        end
+    end
+
+    local cargo = workspace:FindFirstChild("RobRunCargo")
+    if cargo then
+        local clusters = {}
+        for _, c in ipairs(cargo:GetChildren()) do
+            if c:IsA("BasePart") then
+                local info = promptInfo(c)
+                if info and info.object == "Smuggler's Van" and validToken(info.action) then
+                    local cl = findCluster(clusters, info.pos, 0.75)
+                    if not cl then
+                        cl = { pos = info.pos, actions = {}, seen = {} }
+                        clusters[#clusters + 1] = cl
+                    end
+                    addAction(cl.actions, cl.seen, info, localRole)
+                end
+            end
+        end
+        for _, cl in ipairs(clusters) do
+            addMarker(out, posKey("van", cl.pos), "objectives", cl.pos,
+                "Smuggler's Van", nil, finishActions(cl.actions))
+        end
+    end
+end
+
+local function scanLootWorld(now)
+    local started = os.clock()
+    local localRole = LocalPlayer:GetAttribute("RobRunRole")
+    local markers = {}
+    collectBagMarkers(markers, localRole)
+    collectCargoMarkers(markers, localRole)
+    collectContainerMarkers(markers, localRole)
+    collectZoneMarkers(markers, localRole)
+    collectDoorMarkers(markers, localRole)
+    collectObjectiveMarkers(markers, localRole)
+    lootMarkers = markers
+    lootScan.role = localRole
+    lootScan.lastScan = now
+    lootScan.lastScanMs = (os.clock() - started) * 1000
+    lootScan.lastCount = #markers
+    lootScan.scans += 1
+    lootScan.nextScan = now + LOOT_SCAN_INTERVAL
+end
+
+local function createLootPool()
+    local dot = newSquare()
+    dot.Filled = true
+    dot.Transparency = 1
+    dot.Thickness = 1
+    local text = newText(12)
+    return { dot = dot, text = text, lastSeen = 0 }
+end
+
+local function hideLootPool(entry)
+    entry.dot.Visible = false
+    entry.text.Visible = false
+end
+
+local function removeLootPool(entry)
+    pcall(function() entry.dot:Remove() end)
+    pcall(function() entry.text:Remove() end)
+end
+
+local function clearAllLootEsp()
+    for key, entry in pairs(lootPools) do
+        removeLootPool(entry)
+        lootPools[key] = nil
+    end
+end
+
+local function hideAllLootPools()
+    for _, entry in pairs(lootPools) do
+        hideLootPool(entry)
+    end
+end
+
+local function lootPoolCount()
+    local count = 0
+    for _ in pairs(lootPools) do
+        count += 1
+    end
+    return count
+end
+
+local function markerLabel(marker, distance)
+    local parts = { marker.name }
+    if marker.status then
+        parts[#parts + 1] = marker.status
+    end
+    if state.lootShowActions and marker.actions and #marker.actions > 0 then
+        parts[#parts + 1] = table.concat(marker.actions, ", ")
+    end
+    if state.lootShowDistance then
+        parts[#parts + 1] = string.format("%d studs", math.floor(distance + 0.5))
+    end
+    return table.concat(parts, " · ")
+end
+
+local function drawLootMarkers(cam, now)
+    if not canDraw then
+        return
+    end
+    if not state.lootEnabled then
+        clearAllLootEsp()
+        return
+    end
+    local role = LocalPlayer:GetAttribute("RobRunRole")
+    if now >= lootScan.nextScan or role ~= lootScan.role then
+        local ok, err = pcall(scanLootWorld, now)
+        if ok then
+            lootScan.error = nil
+        else
+            lootScan.error = tostring(err)
+            lootScan.nextScan = now + 2
+        end
+    end
+    if #lootMarkers == 0 then
+        clearAllLootEsp()
+        return
+    end
+
+    local camPos = cam.CFrame.Position
+    local vp = cam.ViewportSize
+    local maxDistance = math.max(tonumber(state.lootDistance) or 160, 1)
+    local maxDistanceSq = maxDistance * maxDistance
+    local candidates = {}
+    for _, marker in ipairs(lootMarkers) do
+        local cfg = LOOT_CATEGORY[marker.category]
+        if cfg and state[cfg.stateKey] then
+            local dx = marker.position.X - camPos.X
+            local dy = marker.position.Y - camPos.Y
+            local dz = marker.position.Z - camPos.Z
+            local distSq = dx * dx + dy * dy + dz * dz
+            if distSq <= maxDistanceSq then
+                local sp, onScreen = cam:WorldToViewportPoint(marker.position)
+                if onScreen and sp.Z > LOOT_MIN_Z and finite(sp.X) and finite(sp.Y) then
+                    candidates[#candidates + 1] = {
+                        marker = marker,
+                        x = sp.X,
+                        y = sp.Y,
+                        dist = math.sqrt(distSq),
+                    }
+                end
+            end
+        end
+    end
+    if #candidates > 1 and #candidates > LOOT_MAX_DRAWN then
+        table.sort(candidates, function(a, b)
+            return a.dist < b.dist
+        end)
+    end
+    local drawnCount = math.min(#candidates, LOOT_MAX_DRAWN)
+
+    local seen = {}
+    for i = 1, drawnCount do
+        local cand = candidates[i]
+        local marker = cand.marker
+        local entry = lootPools[marker.key]
+        if not entry then
+            entry = createLootPool()
+            lootPools[marker.key] = entry
+        end
+        seen[marker.key] = true
+        entry.lastSeen = now
+        local color = marker.color
+        local dot = entry.dot
+        dot.Position = Vector2.new(cand.x - 3, cand.y - 3)
+        dot.Size = Vector2.new(6, 6)
+        dot.Color = color
+        dot.Transparency = 1
+        dot.Visible = true
+        local text = entry.text
+        local textY = cand.y - 18
+        if textY < 8 then
+            textY = cand.y + 8
+        end
+        text.Text = markerLabel(marker, cand.dist)
+        text.Position = Vector2.new(cand.x, textY)
+        text.Color = color
+        text.Size = 12
+        text.Visible = true
+    end
+
+    local stale = nil
+    for key, entry in pairs(lootPools) do
+        if not seen[key] then
+            if now - (entry.lastSeen or 0) > LOOT_FADE then
+                stale = stale or {}
+                stale[#stale + 1] = key
+            else
+                hideLootPool(entry)
+            end
+        end
+    end
+    if stale then
+        for _, key in ipairs(stale) do
+            removeLootPool(lootPools[key])
+            lootPools[key] = nil
+        end
+    end
+end
+
 -- Mouse calibration ------------------------------------------------------------
 -- The camera follows real mouse deltas; the degrees turned per pixel depend on
 -- the user's Roblox mouse sensitivity, the current look mode and the game's
@@ -1156,6 +1914,179 @@ local function updateAim(cam, targets, localChar, dt, now)
     end
 end
 
+-- Runtime hooks: infinite range, wallbang, car speed ----------------------------
+-- Every module table below is looked up on ReplicatedFirst.RobRunShared (v1777
+-- layout). Patches are plain table assignments on the module tables the game
+-- requires, saved before changing and restored in uninstallRuntimeHooks().
+local runtimeHooks = {
+    installed = false,
+    errors = {},
+    wrappers = {},
+    carStepCalls = 0,
+    carSpecSwaps = 0,
+    carBase = setmetatable({}, { __mode = "k" }),
+}
+
+local function installRuntimeHooks()
+    if runtimeHooks.installed then
+        return
+    end
+    table.clear(runtimeHooks.errors)
+    local shared = game:GetService("ReplicatedFirst"):FindFirstChild("RobRunShared")
+    if not shared then
+        runtimeHooks.errors[#runtimeHooks.errors + 1] = "RobRunShared not found"
+        return
+    end
+    local function req(name)
+        local inst = shared:FindFirstChild(name)
+        if not inst then
+            error("missing " .. name, 0)
+        end
+        return require(inst)
+    end
+
+    -- Range / wallbang: RobRunBushes.cast and RobRunBodyShots.cast
+    local okBushes, Bushes = pcall(req, "RobRunBushes")
+    if okBushes and type(Bushes.cast) == "function" then
+        local origCast = Bushes.cast
+        local function hookedBushCast(origin, direction, raycastParams)
+            if state.running and state.wallbang then
+                return nil
+            end
+            if state.running and state.infiniteRange and typeof(direction) == "Vector3" then
+                local mag = direction.Magnitude
+                if mag > 0 and mag < INFINITE_RANGE_STUDS then
+                    direction = direction * (INFINITE_RANGE_STUDS / mag)
+                end
+            end
+            return origCast(origin, direction, raycastParams)
+        end
+        Bushes.cast = hookedBushCast
+        runtimeHooks.Bushes = Bushes
+        runtimeHooks.origBushCast = origCast
+        runtimeHooks.wrappers.bushCast = hookedBushCast
+    else
+        runtimeHooks.errors[#runtimeHooks.errors + 1] = "RobRunBushes unavailable"
+    end
+
+    local okBody, BodyShots = pcall(req, "RobRunBodyShots")
+    if okBody and type(BodyShots.cast) == "function" then
+        local origCast = BodyShots.cast
+        local function hookedBodyCast(characters, origin, direction, maxDistance)
+            if state.running and state.infiniteRange and type(maxDistance) == "number"
+                and maxDistance < INFINITE_RANGE_STUDS then
+                maxDistance = INFINITE_RANGE_STUDS
+            end
+            return origCast(characters, origin, direction, maxDistance)
+        end
+        BodyShots.cast = hookedBodyCast
+        runtimeHooks.BodyShots = BodyShots
+        runtimeHooks.origBodyCast = origCast
+        runtimeHooks.wrappers.bodyCast = hookedBodyCast
+    else
+        runtimeHooks.errors[#runtimeHooks.errors + 1] = "RobRunBodyShots unavailable"
+    end
+
+    -- Car speed: scale a private clone of the spec right before the step reads it.
+    local okPhys, CarPhysics = pcall(req, "RobRunCarPhysics")
+    if okPhys and type(CarPhysics.step) == "function" and type(CarPhysics.state) == "function" then
+        local origStep = CarPhysics.step
+        local origState = CarPhysics.state
+        local function hookedStep(instance, flipTAmount, controls)
+            runtimeHooks.carStepCalls = runtimeHooks.carStepCalls + 1
+            local okSt, st = pcall(origState, instance)
+            if okSt and type(st) == "table" and type(st.spec) == "table" then
+                local entry = runtimeHooks.carBase[instance]
+                local cur = st.spec
+                if not entry or (cur ~= entry.base and cur ~= entry.scaled) then
+                    entry = { base = cur, scaled = nil, mult = nil }
+                    runtimeHooks.carBase[instance] = entry
+                end
+                local mult = 1
+                if state.running and state.carSpeedEnabled then
+                    local raw = tonumber(state.carSpeedMultiplier) or 1
+                    if raw == raw and raw ~= math.huge and raw > -math.huge then
+                        mult = math.clamp(raw, 1, CAR_SPEED_MAX_MULT)
+                    end
+                end
+                if mult <= 1.0001 then
+                    if st.spec ~= entry.base then
+                        st.spec = entry.base
+                        runtimeHooks.carSpecSwaps = runtimeHooks.carSpecSwaps + 1
+                    end
+                else
+                    if not entry.scaled or entry.mult ~= mult then
+                        local base = entry.base
+                        local scaled = table.clone(base)
+                        scaled.maxFwd = base.maxFwd * mult
+                        scaled.maxBack = base.maxBack * mult
+                        scaled.drive = base.drive * mult
+                        entry.scaled = scaled
+                        entry.mult = mult
+                        runtimeHooks.carSpecSwaps = runtimeHooks.carSpecSwaps + 1
+                    end
+                    if st.spec ~= entry.scaled then
+                        st.spec = entry.scaled
+                        runtimeHooks.carSpecSwaps = runtimeHooks.carSpecSwaps + 1
+                    end
+                end
+            end
+            return origStep(instance, flipTAmount, controls)
+        end
+        CarPhysics.step = hookedStep
+        runtimeHooks.CarPhysics = CarPhysics
+        runtimeHooks.origCarStep = origStep
+        runtimeHooks.origCarState = origState
+        runtimeHooks.wrappers.carStep = hookedStep
+    else
+        runtimeHooks.errors[#runtimeHooks.errors + 1] = "RobRunCarPhysics unavailable"
+    end
+
+    runtimeHooks.installed = true
+end
+
+local function uninstallRuntimeHooks()
+    -- Put the base car spec back on any car whose state we swapped.
+    if runtimeHooks.CarPhysics and runtimeHooks.origCarState then
+        for car, entry in pairs(runtimeHooks.carBase) do
+            local okSt, st = pcall(runtimeHooks.origCarState, car)
+            if okSt and type(st) == "table" and entry.scaled and st.spec == entry.scaled then
+                st.spec = entry.base
+            end
+        end
+    end
+    table.clear(runtimeHooks.carBase)
+    local function unpatch(mod, key, wrapped, original)
+        if mod and wrapped and original and mod[key] == wrapped then
+            pcall(function()
+                mod[key] = original
+            end)
+        end
+    end
+    unpatch(runtimeHooks.Bushes, "cast", runtimeHooks.wrappers.bushCast, runtimeHooks.origBushCast)
+    unpatch(runtimeHooks.BodyShots, "cast", runtimeHooks.wrappers.bodyCast, runtimeHooks.origBodyCast)
+    unpatch(runtimeHooks.CarPhysics, "step", runtimeHooks.wrappers.carStep, runtimeHooks.origCarStep)
+    runtimeHooks.installed = false
+end
+
+-- Patch only the modules an enabled extra needs; with every extra off (and
+-- right after load) the game's module tables are left exactly as shipped.
+local function hooksNeeded()
+    return state.running and (
+        state.infiniteRange
+        or state.wallbang
+        or state.carSpeedEnabled
+    )
+end
+
+local function syncRuntimeHooks()
+    if hooksNeeded() then
+        installRuntimeHooks()
+    elseif runtimeHooks.installed then
+        uninstallRuntimeHooks()
+    end
+end
+
 -- Frame loop ---------------------------------------------------------------------
 local connections = {}
 local function track(conn)
@@ -1182,6 +2113,7 @@ local function onRender(dt)
         for _, entry in pairs(espPools) do
             hidePool(entry)
         end
+        hideAllLootPools()
         aimLockId = nil
         state.aimTarget = nil
         state.lastTargetSpeed = 0
@@ -1222,6 +2154,8 @@ local function onRender(dt)
         end
     end
 
+    drawLootMarkers(cam, now)
+
     updateFovCircle(cam)
     updateAim(cam, targets, lch, dt, now)
 end
@@ -1247,11 +2181,13 @@ local function stop()
         return
     end
     state.running = false
+    uninstallRuntimeHooks()
     for _, conn in ipairs(connections) do
         pcall(function() conn:Disconnect() end)
     end
     connections = {}
     clearAllEsp()
+    clearAllLootEsp()
     if fovCircle then
         pcall(function() fovCircle:Remove() end)
         fovCircle = nil
@@ -1274,6 +2210,21 @@ local api = {
     State = state,
     Calibration = calibration,
     Recalibrate = resetCalibration,
+    Hooks = runtimeHooks,
+    SyncHooks = syncRuntimeHooks,
+    MenuVisible = function(v)
+        if not Window then
+            return false
+        end
+        if v == nil then
+            Window:Toggle()
+        elseif v then
+            Window:Open()
+        else
+            Window:Close()
+        end
+        return true
+    end,
     Debug = function()
         local yawSlope, pitchSlope, source, samples = "?", "?", "?", 0
         local s = calibration.slopes[if LocalPlayer:GetAttribute("RobRunAiming") == true then "ads" else "hip"]
@@ -1304,9 +2255,47 @@ local api = {
         table.sort(out)
         return table.concat(out, " ")
     end,
+    Loot = function()
+        local counts = {}
+        for _, marker in ipairs(lootMarkers) do
+            counts[marker.category] = (counts[marker.category] or 0) + 1
+        end
+        local keys = {}
+        for k, v in pairs(counts) do
+            keys[#keys + 1] = k .. "=" .. v
+        end
+        table.sort(keys)
+        return {
+            enabled = state.lootEnabled,
+            markers = lootMarkers,
+            count = #lootMarkers,
+            drawn = lootPoolCount(),
+            categories = counts,
+            summary = table.concat(keys, " "),
+            role = lootScan.role,
+            scans = lootScan.scans,
+            lastCount = lootScan.lastCount,
+            lastScanMs = lootScan.lastScanMs,
+            nextScan = lootScan.nextScan,
+            error = lootScan.error,
+        }
+    end,
+    RescanLoot = function()
+        lootScan.nextScan = 0
+        lootScan.role = nil
+    end,
+    LootLabels = function()
+        local out = {}
+        for _, marker in ipairs(lootMarkers) do
+            out[#out + 1] = string.format("%s | %s | %s | %s", marker.category, marker.name,
+                marker.status or "", table.concat(marker.actions or {}, ", "))
+        end
+        return out
+    end,
 }
 genv.SR_ESP = api
-print("[larp.cc] Steal And Run soft aim + ESP loaded on place " .. tostring(game.PlaceId) .. " v" .. tostring(game.PlaceVersion))
+print("[larp.cc] Steal And Run loaded on place " .. tostring(game.PlaceId) .. " v" .. tostring(game.PlaceVersion)
+    .. " extras=off hooks=lazy (installed on first extra toggle)")
 
 -- Menu (WindUI, same Midnight Purple theme as the other larp.cc menus) -------------
 local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
@@ -1383,9 +2372,17 @@ local okUI, uiError = pcall(function()
         Theme = "MidnightPurple",
         Resizable = false,
         ToggleKeybind = Enum.KeyCode.RightShift,
+        ToggleKey = Enum.KeyCode.RightShift,
         IgnoreAlerts = true,
         User = { Enabled = false },
     })
+    if type(Window.SetToggleKey) == "function" then
+        pcall(function()
+            Window:SetToggleKey(Enum.KeyCode.RightShift)
+        end)
+    else
+        Window.ToggleKey = Enum.KeyCode.RightShift
+    end
 
     local mainFrame = Window.UIElements.Main
     local topbar = Window.UIElements and mainFrame and mainFrame.Main and mainFrame.Main.Topbar
@@ -1519,6 +2516,8 @@ local okUI, uiError = pcall(function()
 
     local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
     local EspTab = Window:Tab({ Title = "ESP", Icon = "eye" })
+    local LootTab = Window:Tab({ Title = "Loot", Icon = "search" })
+    local ExtrasTab = Window:Tab({ Title = "Extras", Icon = "zap" })
 
     -- Aimbot tab ----------------------------------------------------------------
     AimTab:Paragraph({
@@ -1752,9 +2751,202 @@ local okUI, uiError = pcall(function()
         end,
     })
 
+    -- Loot tab ------------------------------------------------------------------
+    LootTab:Paragraph({
+        Title = "Loot & objective ESP",
+        Desc = "World markers built from the game's interactable prompt attributes (UseAction / UseObject / UseNeedRole). Same-spot prompts (Safe + Mini Drill, Alarm + repair) merge into one marker, only actions for your current RobRunRole are listed, and only the loot folders are rescanned every 0.7 s.",
+    })
+
+    LootTab:Toggle({
+        Title = "Enable loot ESP",
+        Desc = "Master switch for all world markers below",
+        Icon = "search",
+        Value = state.lootEnabled,
+        Callback = function(enabled)
+            state.lootEnabled = enabled
+            if not enabled then
+                clearAllLootEsp()
+            else
+                lootScan.nextScan = 0
+                lootScan.role = nil
+            end
+        end,
+    })
+
+    LootTab:Slider({
+        Title = "Loot distance",
+        Desc = "Studs; farther markers are not drawn. The nearest 120 on-screen markers are drawn when the list is dense",
+        Value = { Min = 40, Max = 400, Default = state.lootDistance },
+        Step = 10,
+        Callback = function(v)
+            state.lootDistance = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Loot bags",
+        Desc = "Dropped bags (RobRunLootBags) with owner name and Search / Confiscate prompts",
+        Value = state.lootShowBags,
+        Callback = function(v)
+            state.lootShowBags = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Dropped cargo",
+        Desc = "Cargo_* items with their Take Cargo / Confiscate Cargo prompts, item name and rarity",
+        Value = state.lootShowCargo,
+        Callback = function(v)
+            state.lootShowCargo = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Safes & containers",
+        Desc = "World loot containers: safes, cashboxes, cabinets, alarms, terminals, displays and exhibits",
+        Value = state.lootShowContainers,
+        Callback = function(v)
+            state.lootShowContainers = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Street loot",
+        Desc = "Stealable items in the zone Loot folders; locked ones are marked Locked",
+        Value = state.lootShowStreet,
+        Callback = function(v)
+            state.lootShowStreet = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Showcase loot",
+        Desc = "Shop showcase items (weapons, jewelry and valuables) with locked state",
+        Value = state.lootShowShowcases,
+        Callback = function(v)
+            state.lootShowShowcases = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Objectives",
+        Desc = "Fence, Smuggler's Van, Armory refill, salary / Confiscated Goods desk, fence cash piles, ATM, Secured Computer and dropped cash",
+        Value = state.lootShowObjectives,
+        Callback = function(v)
+            state.lootShowObjectives = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Locked doors",
+        Desc = "Doors with Break / Unlock / Lockpick prompts (about 28 around the city). Off by default to keep the view clean",
+        Value = state.lootShowDoors,
+        Callback = function(v)
+            state.lootShowDoors = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Show actions",
+        Desc = "Append the role-filtered prompt actions (Search, Take Cargo, ...) to each label",
+        Value = state.lootShowActions,
+        Callback = function(v)
+            state.lootShowActions = v
+        end,
+    })
+
+    LootTab:Toggle({
+        Title = "Show loot distance",
+        Desc = "Append rounded distance in studs to each label",
+        Value = state.lootShowDistance,
+        Callback = function(v)
+            state.lootShowDistance = v
+        end,
+    })
+
+    LootTab:Button({
+        Title = "Rescan loot now",
+        Desc = "Force a folder rescan on the next frame (also happens automatically every 0.7 s)",
+        Icon = "search",
+        Callback = function()
+            lootScan.nextScan = 0
+            lootScan.role = nil
+            if WindUI and WindUI.Notify then
+                WindUI:Notify({
+                    Title = "larp.cc",
+                    Content = "Loot folders will be rescanned on the next frame",
+                    Icon = "circle-check",
+                    Duration = 3,
+                })
+            end
+        end,
+    })
+
+    -- Extras tab ----------------------------------------------------------------
+    ExtrasTab:Paragraph({
+        Title = "Combat & vehicle extras",
+        Desc = "Off by default. Infinite range and wallbang change the client's shot casts (the server still receives the same Fire payload shape; server-side validation is unknown). Car speed scales the local physics spec of the car you are driving, so how far the speed replicates to other players is not verified.",
+    })
+
+    ExtrasTab:Toggle({
+        Title = "Infinite shooting range",
+        Desc = "Extends the client's bullet casts (RobRunBushes.cast and RobRunBodyShots.cast) to 4000 studs",
+        Value = state.infiniteRange,
+        Callback = function(v)
+            state.infiniteRange = v
+            syncRuntimeHooks()
+        end,
+    })
+
+    ExtrasTab:Toggle({
+        Title = "Shoot through walls (wallbang)",
+        Desc = "Skips world-geometry blocking in RobRunBushes.cast so shots pass through walls and props (body hit capsules still work as normal)",
+        Value = state.wallbang,
+        Callback = function(v)
+            state.wallbang = v
+            syncRuntimeHooks()
+        end,
+    })
+
+    ExtrasTab:Toggle({
+        Title = "Car speed modifier",
+        Desc = "Scales max forward/reverse speed and drive force of the car you are in",
+        Icon = "zap",
+        Value = state.carSpeedEnabled,
+        Callback = function(v)
+            state.carSpeedEnabled = v
+            syncRuntimeHooks()
+        end,
+    })
+
+    ExtrasTab:Slider({
+        Title = "Car speed multiplier",
+        Desc = "1x = stock. Applied to maxFwd, maxBack and drive on the car's local physics spec",
+        Value = { Min = 1, Max = CAR_SPEED_MAX_MULT, Default = state.carSpeedMultiplier },
+        Step = 0.1,
+        Callback = function(v)
+            state.carSpeedMultiplier = v
+        end,
+    })
+
+    ExtrasTab:Paragraph({
+        Title = "Menu show / hide",
+        Desc = "Press RightShift to hide or show this menu. The menu also stays reachable from its open button / the RightShift key.",
+    })
+
+    ExtrasTab:Button({
+        Title = "Hide menu now",
+        Desc = "Press RightShift or click the open button to bring it back",
+        Callback = function()
+            if Window then
+                Window:Close()
+            end
+        end,
+    })
+
     -- Sidebar layout pass: WindUI sizes the tab list against the raw sidebar
     -- width even though the scroller is padded on both sides; recompute the
-    -- sidebar width and lay the two tab pills out inside the card.
+    -- sidebar width and lay the tab pills out inside the card.
     local TOPBAR_H = (Window.Topbar and Window.Topbar.Height) or 52
     local SIDEBAR_MIN, SIDEBAR_MAX = 164, 220
     local SIDEBAR_INSET_X = 14
@@ -1805,7 +2997,7 @@ local okUI, uiError = pcall(function()
             listLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
             listLayout.VerticalAlignment = Enum.VerticalAlignment.Top
         end
-        for _, tab in ipairs({ AimTab, EspTab }) do
+        for _, tab in ipairs({ AimTab, EspTab, LootTab, ExtrasTab }) do
             local pill = tab and tab.UIElements and tab.UIElements.Main
             if pill then
                 pill.Size = UDim2.new(1, 0, 0, 0)
@@ -1873,7 +3065,10 @@ local okUI, uiError = pcall(function()
         Window = Window,
         AimTab = AimTab,
         EspTab = EspTab,
+        LootTab = LootTab,
+        ExtrasTab = ExtrasTab,
     }
+    state.menuKey = Enum.KeyCode.RightShift.Name
 end)
 
 if not okUI then
